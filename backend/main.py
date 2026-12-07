@@ -26,6 +26,14 @@ except Exception as e:
     support_router = None
     print(f"ВНИМАНИЕ: раздел поддержки (routers/support.py) не загружен: {e!r}")
 
+# Create Studio (правка фото и видео из фото) подключается так же, с защитой.
+try:
+    from routers.create_studio import router as create_studio_router
+except Exception as e:
+    create_studio_router = None
+    print(f"ВНИМАНИЕ: раздел Create Studio (routers/create_studio.py) не загружен: {e!r}")
+    traceback.print_exc()
+
 app = FastAPI(title="Avatar Studio Backend (Cloud)")
 
 
@@ -57,6 +65,8 @@ if ai_router is not None:
     app.include_router(ai_router)
 if support_router is not None:
     app.include_router(support_router)
+if create_studio_router is not None:
+    app.include_router(create_studio_router)
 
 
 @app.on_event("startup")
