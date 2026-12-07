@@ -23,6 +23,10 @@ Create Studio — продукт BestConsulting. Сейчас доступны �
   - Replace the background with a bright white studio background. Keep the product exactly the same.
   - Make the photo look like a warm evening shot, keep the person's face and identity unchanged.
 - Если на фото человек, добавляйте: keep the person's face and identity unchanged.
+- Второе фото (необязательно): можно приложить, например, одежду или предмет. В запросе называйте фото: picture 1 — основное, picture 2 — второе.
+  - Dress the person from picture 1 in the outfit from picture 2. Keep the face, hairstyle, pose and background of picture 1 unchanged.
+- Смена позы: Change the pose: [новая поза]. Keep the face, hairstyle, body proportions and clothes exactly the same. Внешность может немного меняться, это ограничение модели; если нужно точнее, пробуйте несколько запусков.
+- Примерка показывает, как одежда может выглядеть, но не точный размер и посадку.
 - Слабые места: мелкий текст и логотипы, много людей в кадре, сложные руки. Если результат не тот, переформулируйте и меняйте что-то одно. Повторный запуск даёт другой вариант.
 
 # КАК ПОЛУЧИТЬ ХОРОШЕЕ ВИДЕО ИЗ ФОТО
