@@ -14,6 +14,7 @@ Create Studio: правка фото по тексту и оживление к�
   CREATE_EST_IMAGE_SECONDS       оценка оплачиваемых секунд GPU на одну правку фото
   CREATE_EST_VIDEO_SECONDS_PER_SECOND  оплачиваемых секунд GPU на секунду видео
   CREATE_VIDEO_DURATIONS         доступные длительности, по умолчанию 3,5
+  UNLIMITED_USER_IDS             (общая переменная) владельцы: генерации бесплатны
 
 Как пересчитать цену по замерам: после первых генераций в логах Railway есть
 строки «create.studio cost»: реальное время выполнения и себестоимость.
@@ -82,12 +83,25 @@ def _check_consent(consent: bool):
         )
 
 
+# Фильтр запросов: откровенный и обнажённый контент не принимаем
+BLOCKED_STEMS = (
+    "nude", "naked", "topless", "nsfw", "porn", "erotic", "sexy", "sexual", "genital", "nipple",
+    "голый", "голая", "голые", "обнаж", "эрот", "порно", "сексуал", "секси", "интим",
+)
+
+
 def _check_prompt(prompt: str) -> str:
     prompt = (prompt or "").strip()
     if len(prompt) < 3:
         raise HTTPException(status_code=400, detail="Опишите задачу: что нужно изменить.")
     if len(prompt) > 1000:
         raise HTTPException(status_code=400, detail="Запрос длиннее 1000 символов, сократите его.")
+    low = prompt.lower()
+    if any(stem in low for stem in BLOCKED_STEMS):
+        raise HTTPException(
+            status_code=400,
+            detail="Запрос отклонён: откровенный контент и обнажённые изображения недоступны. Переформулируйте.",
+        )
     return prompt
 
 
@@ -179,6 +193,12 @@ def _submit(task_input: dict) -> str:
     return job_id
 
 
+@router.get("/me")
+async def me(user_id: str = Depends(get_current_user_id)):
+    """Для владельца (UNLIMITED_USER_IDS) генерации бесплатны: страница не требует баланс."""
+    return {"free": user_id in UNLIMITED_USER_IDS}
+
+
 @router.get("/prices")
 async def prices():
     return {
@@ -192,6 +212,7 @@ async def prices():
 @router.post("/image-edit")
 async def image_edit(
     image: UploadFile = File(...),
+    reference: UploadFile = File(None),
     prompt: str = Form(...),
     consent: bool = Form(False),
     user_id: str = Depends(get_current_user_id),
@@ -201,17 +222,21 @@ async def image_edit(
     prompt = _check_prompt(prompt)
     data = await image.read()
     _check_image(data)
+    task_input = {
+        "task": "image_edit",
+        "prompt": prompt,
+        "image_base64": base64.b64encode(data).decode("ascii"),
+        "lightning": True,
+    }
+    if reference is not None and reference.filename:
+        ref_data = await reference.read()
+        _check_image(ref_data)
+        if len(data) + len(ref_data) > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="Два фото вместе больше 6 МБ. Загрузите фото поменьше.")
+        task_input["image2_base64"] = base64.b64encode(ref_data).decode("ascii")
     price = price_image()
     _ensure_funds(db, user_id, price)
-    job_id = await asyncio.to_thread(
-        _submit,
-        {
-            "task": "image_edit",
-            "prompt": prompt,
-            "image_base64": base64.b64encode(data).decode("ascii"),
-            "lightning": True,
-        },
-    )
+    job_id = await asyncio.to_thread(_submit, task_input)
     _register(job_id, user_id, "image", price)
     return {"job_id": job_id, "price_usd": price}
 
