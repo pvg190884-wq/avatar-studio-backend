@@ -5,6 +5,7 @@ Create Studio: правка фото по тексту и оживление к�
 """
 import asyncio
 import base64
+import json
 import os
 import time
 import uuid
@@ -39,7 +40,9 @@ QUEUE_WAIT_LIMIT_SECONDS = int(os.getenv("CREATE_QUEUE_WAIT_LIMIT_SECONDS", "180
 FILE_KEEP_SECONDS = 24 * 3600
 ASSISTANT_MODEL = os.getenv("ASSISTANT_MODEL", "openai/gpt-4o-mini")
 ASSISTANT_PER_HOUR = 30
-ACTIVE_STATUSES = ("SUBMITTING", "IN_QUEUE", "IN_PROGRESS")
+ACTIVE_STATUSES = ("QUEUED", "SUBMITTING", "IN_QUEUE", "IN_PROGRESS")
+RUNNING_STATUSES = ("SUBMITTING", "IN_QUEUE", "IN_PROGRESS")
+_QUEUE_LOCK = asyncio.Lock()
 router = APIRouter(prefix="/api/create", tags=["create-studio"])
 ASSIST_CALLS: dict = defaultdict(deque)
 
@@ -96,8 +99,8 @@ def _cleanup():
         pass
 
 
-def _reserve_job(db: Session, user_id: str, kind: str, price: float) -> str:
-    """Создаёт постоянную задачу и резервирует средства одной транзакцией."""
+def _reserve_job(db: Session, user_id: str, kind: str, price: float, task_input: dict) -> str:
+    """Сохраняет задание и резервирует баланс до постановки в очередь."""
     job_id = uuid.uuid4().hex
     try:
         if user_id not in UNLIMITED_USER_IDS:
@@ -114,8 +117,8 @@ def _reserve_job(db: Session, user_id: str, kind: str, price: float) -> str:
             if available < price:
                 raise HTTPException(status_code=402, detail=f"Недостаточно средств: нужно ${price:.2f}, доступно ${max(available, 0):.2f}")
         db.add(CreateStudioJob(
-            job_id=job_id, user_id=user_id, job_type=kind, status="SUBMITTING",
-            runpod_job_id=None, input_data=None, output_path=None,
+            job_id=job_id, user_id=user_id, job_type=kind, status="QUEUED",
+            runpod_job_id=None, input_data=json.dumps(task_input), output_path=None,
             price_usd=price, reserved_usd=price if user_id not in UNLIMITED_USER_IDS else 0.0,
             charged=0, error=None, created_at=datetime.utcnow(), updated_at=datetime.utcnow(),
         ))
@@ -134,33 +137,89 @@ def _submit(task_input: dict) -> str:
         {"input": task_input, "policy": {"ttl": JOB_TTL_SECONDS * 1000}},
         "create.studio",
     )
-    job_id = job.get("id")
-    if not job_id:
+    runpod_id = job.get("id")
+    if not runpod_id:
         raise HTTPException(status_code=502, detail=f"RunPod не вернул id задачи: {job}")
-    return job_id
+    return runpod_id
 
 
-def _send_to_runpod(db: Session, local_id: str, task_input: dict) -> dict:
-    try:
-        runpod_id = _submit(task_input)
-        row = db.query(CreateStudioJob).filter(CreateStudioJob.job_id == local_id).with_for_update().first()
+async def _dispatch_next(db: Session) -> None:
+    """Запускает не более одной задачи Create Studio одновременно в этом backend-процессе."""
+    async with _QUEUE_LOCK:
+        running = db.query(CreateStudioJob).filter(CreateStudioJob.status.in_(RUNNING_STATUSES)).first()
+        if running:
+            return
+        row = db.query(CreateStudioJob).filter(CreateStudioJob.status == "QUEUED").order_by(
+            CreateStudioJob.created_at.asc(), CreateStudioJob.id.asc()
+        ).with_for_update().first()
         if row is None:
-            raise HTTPException(status_code=500, detail="Не удалось сохранить задачу")
-        row.runpod_job_id = runpod_id
-        row.status = "IN_QUEUE"
-        row.updated_at = datetime.utcnow()
-        db.commit()
-        return {"job_id": local_id, "price_usd": float(row.price_usd)}
-    except Exception as exc:
-        db.rollback()
-        row = db.query(CreateStudioJob).filter(CreateStudioJob.job_id == local_id).with_for_update().first()
-        if row:
-            row.status = "FAILED"
-            row.reserved_usd = 0.0
-            row.error = str(exc)[:1000]
+            return
+        local_id = row.job_id
+        try:
+            task_input = json.loads(row.input_data or "{}")
+            if not task_input:
+                raise ValueError("В очереди отсутствуют данные задания")
+            row.status = "SUBMITTING"
             row.updated_at = datetime.utcnow()
             db.commit()
-        raise
+            # В фоновый поток уходит только HTTP-вызов, SQLAlchemy Session остаётся в основном потоке.
+            runpod_id = await asyncio.to_thread(_submit, task_input)
+            row = db.query(CreateStudioJob).filter(CreateStudioJob.job_id == local_id).with_for_update().first()
+            if row is None:
+                return
+            row.runpod_job_id = runpod_id
+            row.input_data = None
+            row.status = "IN_QUEUE"
+            row.updated_at = datetime.utcnow()
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            failed = db.query(CreateStudioJob).filter(CreateStudioJob.job_id == local_id).with_for_update().first()
+            if failed and failed.status not in ("COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"):
+                failed.status = "FAILED"
+                failed.reserved_usd = 0.0
+                failed.error = str(exc)[:1000]
+                failed.updated_at = datetime.utcnow()
+                db.commit()
+            # После ошибки пропускаем это задание и пытаемся запустить следующее.
+            await _dispatch_next_unlocked(db)
+
+
+async def _dispatch_next_unlocked(db: Session) -> None:
+    """Внутренний запуск следующего задания, когда блокировка очереди уже удерживается."""
+    running = db.query(CreateStudioJob).filter(CreateStudioJob.status.in_(RUNNING_STATUSES)).first()
+    if running:
+        return
+    row = db.query(CreateStudioJob).filter(CreateStudioJob.status == "QUEUED").order_by(
+        CreateStudioJob.created_at.asc(), CreateStudioJob.id.asc()
+    ).with_for_update().first()
+    if row is None:
+        return
+    local_id = row.job_id
+    try:
+        task_input = json.loads(row.input_data or "{}")
+        if not task_input:
+            raise ValueError("В очереди отсутствуют данные задания")
+        row.status = "SUBMITTING"
+        row.updated_at = datetime.utcnow()
+        db.commit()
+        runpod_id = await asyncio.to_thread(_submit, task_input)
+        row = db.query(CreateStudioJob).filter(CreateStudioJob.job_id == local_id).with_for_update().first()
+        if row:
+            row.runpod_job_id = runpod_id
+            row.input_data = None
+            row.status = "IN_QUEUE"
+            row.updated_at = datetime.utcnow()
+            db.commit()
+    except Exception as exc:
+        db.rollback()
+        failed = db.query(CreateStudioJob).filter(CreateStudioJob.job_id == local_id).with_for_update().first()
+        if failed and failed.status not in ("COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"):
+            failed.status = "FAILED"
+            failed.reserved_usd = 0.0
+            failed.error = str(exc)[:1000]
+            failed.updated_at = datetime.utcnow()
+            db.commit()
 
 
 @router.get("/me")
@@ -191,8 +250,10 @@ async def image_edit(
             raise HTTPException(status_code=413, detail="Два фото вместе больше 6 МБ. Загрузите фото поменьше.")
         task_input["image2_base64"] = base64.b64encode(ref_data).decode("ascii")
     _cleanup()
-    local_id = _reserve_job(db, user_id, "image", price_image())
-    return await asyncio.to_thread(_send_to_runpod, db, local_id, task_input)
+    local_id = _reserve_job(db, user_id, "image", price_image(), task_input)
+    await _dispatch_next(db)
+    queued = db.query(CreateStudioJob).filter(CreateStudioJob.job_id == local_id).first()
+    return {"job_id": local_id, "status": queued.status if queued else "QUEUED", "price_usd": price_image()}
 
 
 @router.post("/image-to-video")
@@ -211,10 +272,12 @@ async def image_to_video(
     data = await image.read()
     _check_image(data)
     _cleanup()
-    local_id = _reserve_job(db, user_id, "video", price_video(duration))
     task_input = {"task": "image_to_video", "prompt": prompt, "image_base64": base64.b64encode(data).decode("ascii"),
                   "duration": duration, "width": width, "height": height, "lightning": True}
-    return await asyncio.to_thread(_send_to_runpod, db, local_id, task_input)
+    local_id = _reserve_job(db, user_id, "video", price_video(duration), task_input)
+    await _dispatch_next(db)
+    queued = db.query(CreateStudioJob).filter(CreateStudioJob.job_id == local_id).first()
+    return {"job_id": local_id, "status": queued.status if queued else "QUEUED", "price_usd": price_video(duration)}
 
 
 def _done(job_id: str, row: CreateStudioJob) -> dict:
@@ -272,12 +335,14 @@ async def get_status(job_id: str, user_id: str = Depends(get_current_user_id), d
         return {"job_id": job_id, "status": row.status or "SUBMITTING"}
     if row.created_at and (datetime.utcnow() - row.created_at).total_seconds() > JOB_TTL_SECONDS:
         _fail_job(db, job_id, "TIMED_OUT", "Время ожидания истекло. Деньги не списаны.")
+        await _dispatch_next(db)
         raise HTTPException(status_code=504, detail="Время ожидания истекло. Деньги не списаны, попробуйте ещё раз.")
 
     runpod_id = row.runpod_job_id
     resp = await asyncio.to_thread(requests.get, f"{CREATE_BASE_URL}/status/{runpod_id}", headers=HEADERS, timeout=30)
     if resp.status_code == 404:
         _fail_job(db, job_id, "TIMED_OUT", "Задача истекла в RunPod")
+        await _dispatch_next(db)
         raise HTTPException(status_code=504, detail="Задача истекла. Деньги не списаны, попробуйте ещё раз.")
     if resp.status_code in (401, 403):
         raise HTTPException(status_code=502, detail="Сервер не смог обратиться к RunPod: ключ отклонён. Деньги не списаны.")
@@ -296,6 +361,7 @@ async def get_status(job_id: str, user_id: str = Depends(get_current_user_id), d
             except requests.exceptions.RequestException as exc:
                 print(f"create.studio: не удалось отменить {runpod_id}: {exc}")
             _fail_job(db, job_id, "CANCELLED", "Нет свободных видеокарт. Задача отменена, деньги не списаны.")
+            await _dispatch_next(db)
             raise HTTPException(status_code=503, detail="Сейчас нет свободных видеокарт. Задача отменена, деньги не списаны. Повторите через несколько минут.")
 
     if status == "COMPLETED":
@@ -303,10 +369,12 @@ async def get_status(job_id: str, user_id: str = Depends(get_current_user_id), d
         if output.get("error"):
             reason = f"Генерация не удалась: {str(output['error'])[:300]}. Деньги не списаны."
             _fail_job(db, job_id, "FAILED", reason)
+            await _dispatch_next(db)
             raise HTTPException(status_code=502, detail=reason)
         b64 = output.get("file_base64")
         if not b64:
             _fail_job(db, job_id, "FAILED", "Воркер не вернул файл. Деньги не списаны.")
+            await _dispatch_next(db)
             raise HTTPException(status_code=502, detail="Воркер не вернул файл. Деньги не списаны.")
         mime = output.get("mime") or ("video/mp4" if row.job_type == "video" else "image/png")
         ext = {"video/mp4": "mp4", "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}.get(mime, "bin")
@@ -325,12 +393,14 @@ async def get_status(job_id: str, user_id: str = Depends(get_current_user_id), d
             if os.path.exists(path):
                 os.remove(path)
             raise
+        await _dispatch_next(db)
         print(f"create.studio cost: kind={row.job_type} exec={exec_s:.1f}s delay={delay_s:.1f}s gpu_cost=${exec_s * GPU_COST_PER_SECOND_USD:.4f} charged=${row.price_usd:.2f}")
         return _done(job_id, row)
 
     if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
         reason = str(data.get("error") or "Генерация не удалась. Деньги не списаны.")[:500]
         _fail_job(db, job_id, status, reason)
+        await _dispatch_next(db)
         raise HTTPException(status_code=502, detail=reason)
     return {"job_id": job_id, "status": status or "IN_PROGRESS"}
 
