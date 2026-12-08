@@ -158,7 +158,8 @@ def _check_image(data: bytes, filename: str = "") -> bytes:
         from PIL import Image
 
         raw = rawpy.RawPy()
-        raw.open_buffer(data)
+        raw.open_buffer(io.BytesIO(data))
+        raw.unpack()
 
         rgb = raw.postprocess(
             use_camera_wb=True,
