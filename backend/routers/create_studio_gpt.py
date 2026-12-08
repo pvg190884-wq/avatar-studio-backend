@@ -16,6 +16,7 @@ GPT_IMAGE_IMAGE_OUTPUT_USD_PER_1M       — цена image output за 1 млн 
 
 import os
 import math
+import hashlib
 import asyncio
 import base64
 import requests
@@ -45,7 +46,23 @@ GPT_IMAGE_MODEL = os.getenv(
 ).strip()
 
 MARKUP_MULTIPLIER = 2.0
-MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_BYTES = 80 * 1024 * 1024
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_OPENAI_SINGLE_IMAGE_BYTES = 50 * 1024 * 1024
+GPT_IMAGE_QUALITY = os.getenv("GPT_IMAGE_QUALITY", "max").strip().lower()
+GPT_IMAGE_COMPLEXITY = os.getenv("GPT_IMAGE_COMPLEXITY", "high").strip().lower()
+# The current GPT Image generation guide documents xhigh and max for
+# GPT-Image-2.6 Sunburst/Flare and GPT-Image-2.5 Sunburst/Flare.
+# Older GPT Image models support up to high. Use max for the professional
+# Create Studio modes; retain a safe value for explicitly configured older models.
+if GPT_IMAGE_MODEL.startswith(("gpt-image-2.6", "gpt-image-2.5")):
+    if GPT_IMAGE_QUALITY not in {"auto", "low", "medium", "high", "xhigh", "max"}:
+        GPT_IMAGE_QUALITY = "max"
+else:
+    if GPT_IMAGE_QUALITY not in {"auto", "low", "medium", "high"}:
+        GPT_IMAGE_QUALITY = "high"
+if GPT_IMAGE_COMPLEXITY not in {"low", "medium", "high"}:
+    GPT_IMAGE_COMPLEXITY = "high"
 
 # Стандартные тарифы модели за 1 млн токенов.
 # Их можно изменить через Railway Variables.
@@ -145,31 +162,124 @@ def check_prompt(prompt: str) -> str:
 
 
 def check_image(data: bytes, filename: str):
+    """Validate an input and develop supported RAW files without downscaling."""
+    filename = os.path.basename(filename or "input.jpg")
     if not data:
-        raise HTTPException(
-            status_code=400,
-            detail="Загружен пустой файл.",
-        )
-
-    if len(data) > MAX_IMAGE_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail="Размер фотографии превышает 20 МБ.",
-        )
+        raise HTTPException(status_code=400, detail="Загружен пустой файл.")
+    if len(data) >= MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Размер исходного файла должен быть меньше 50 МБ.")
 
     if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg", "input.jpg"
-
+        return data, "image/jpeg", filename if filename.lower().endswith((".jpg", ".jpeg")) else "input.jpg"
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png", "input.png"
+        return data, "image/png", filename if filename.lower().endswith(".png") else "input.png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return data, "image/webp", filename if filename.lower().endswith(".webp") else "input.webp"
 
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp", "input.webp"
+    extension = os.path.splitext(filename or "")[1].lower()
+    raw_extensions = {
+        ".arw", ".cr2", ".cr3", ".nef", ".raf", ".orf", ".rw2", ".dng",
+        ".pef", ".srw", ".3fr", ".ari", ".bay", ".cap", ".eip", ".erf",
+        ".fff", ".gpr", ".iiq", ".k25", ".kdc", ".mdc", ".mef", ".mos",
+        ".mrw", ".nrw", ".obm", ".ori", ".rwl", ".x3f",
+    }
+    if extension not in raw_extensions:
+        raise HTTPException(status_code=400, detail="Поддерживаются JPG, PNG, WEBP и RAW: ARW, CR2, CR3, NEF, RAF, ORF, RW2, DNG и другие форматы LibRaw.")
 
-    raise HTTPException(
-        status_code=400,
-        detail="Поддерживаются JPG, PNG и WEBP.",
-    )
+    raw = None
+    try:
+        import io
+        import rawpy
+        from PIL import Image
+        raw = rawpy.RawPy()
+        raw.open_buffer(io.BytesIO(data))
+        raw.unpack()
+        rgb = raw.postprocess(use_camera_wb=True, no_auto_bright=True, output_bps=8, half_size=False)
+        developed = Image.fromarray(rgb)
+        converted = b""
+        # Сохраняем полное разрешение RAW. Если JPEG превышает лимит одного
+        # изображения OpenAI, постепенно уменьшаем только степень сжатия,
+        # не уменьшая количество пикселей.
+        for jpeg_quality in (98, 96, 94, 92, 90, 88, 85):
+            output = io.BytesIO()
+            developed.save(
+                output,
+                format="JPEG",
+                quality=jpeg_quality,
+                subsampling=0,
+                optimize=True,
+            )
+            converted = output.getvalue()
+            if converted and len(converted) < MAX_OPENAI_SINGLE_IMAGE_BYTES:
+                break
+        if not converted or len(converted) >= MAX_OPENAI_SINGLE_IMAGE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="Проявленный RAW-файл превышает лимит OpenAI 50 МБ даже при высококачественном JPEG-сжатии.",
+            )
+        return converted, "image/jpeg", os.path.splitext(filename)[0] + ".jpg"
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"GPT Image RAW conversion failed: {type(exc).__name__}: {exc}")
+        raise HTTPException(status_code=422, detail="Не удалось проявить RAW-файл. Проверьте поддержку камеры установленной версией LibRaw.")
+    finally:
+        if raw is not None:
+            try:
+                raw.close()
+            except Exception:
+                pass
+
+
+def recommended_output_size(image_data: bytes, fallback: str = "auto") -> str:
+    """
+    Подбирает размер результата GPT Image 2.6 близкий к 4K, сохраняя
+    пропорции референса. Ограничения взяты из Image Generation Guide:
+    край <= 3840 px, кратность 16, площадь <= 8 294 400 px.
+    Для экстремальных пропорций используем auto.
+    """
+    if not image_data:
+        return fallback
+
+    try:
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(image_data)) as image:
+            width, height = image.size
+
+        if width < 1 or height < 1:
+            return fallback
+        aspect = width / height
+        if aspect < (1 / 3) or aspect > 3:
+            return fallback
+
+        max_edge = 3840
+        max_pixels = 8_294_400
+        scale = min(
+            max_edge / max(width, height),
+            math.sqrt(max_pixels / (width * height)),
+        )
+        target_width = max(16, int(math.floor((width * scale) / 16) * 16))
+        target_height = max(16, int(math.floor((height * scale) / 16) * 16))
+
+        while (
+            max(target_width, target_height) > max_edge
+            or target_width * target_height > max_pixels
+        ):
+            if target_width >= target_height:
+                target_width -= 16
+            else:
+                target_height -= 16
+            if target_width < 16 or target_height < 16:
+                return fallback
+
+        if target_width * target_height < 655_360:
+            return fallback
+
+        return f"{target_width}x{target_height}"
+    except Exception:
+        return fallback
 
 
 def check_balance(db: Session, user_id: str, max_charge: float):
@@ -336,12 +446,17 @@ def calculate_user_price(usage: dict, pricing: dict) -> dict:
 
 def call_openai(
     prompt: str,
-    image_data: bytes,
-    image_name: str,
-    image_mime: str,
+    image_data: bytes = None,
+    image_name: str = None,
+    image_mime: str = None,
     reference_data: bytes = None,
     reference_name: str = None,
     reference_mime: str = None,
+    image_inputs: list[dict] = None,
+    quality: str = None,
+    complexity: str = None,
+    size: str = None,
+    safety_identifier: str = None,
 ) -> dict:
     api_key = os.getenv("OPENAI_API_KEY")
 
@@ -351,24 +466,16 @@ def call_openai(
             detail="OPENAI_API_KEY не настроен на сервере.",
         )
 
-    files = [
-        (
-            "image[]",
-            (image_name, image_data, image_mime),
-        )
-    ]
-
-    if reference_data:
-        files.append(
-            (
-                "image[]",
-                (
-                    reference_name,
-                    reference_data,
-                    reference_mime,
-                ),
-            )
-        )
+    files = []
+    if image_inputs:
+        for item in image_inputs:
+            files.append(("image[]", (item["name"], item["data"], item["mime"])))
+    else:
+        files.append(("image[]", (image_name, image_data, image_mime)))
+        if reference_data:
+            files.append(("image[]", (reference_name, reference_data, reference_mime)))
+    if not files:
+        raise HTTPException(status_code=400, detail="Не передано ни одного исходного изображения.")
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -377,10 +484,13 @@ def call_openai(
     payload = {
         "model": GPT_IMAGE_MODEL,
         "prompt": prompt,
-        "size": "auto",
-        "quality": "high",
+        "size": size or "auto",
+        "quality": quality or GPT_IMAGE_QUALITY,
+        "complexity": complexity or GPT_IMAGE_COMPLEXITY,
         "output_format": "png",
     }
+    if safety_identifier:
+        payload["safety_identifier"] = str(safety_identifier)[:128]
 
     try:
         response = requests.post(
@@ -465,6 +575,8 @@ async def realism_prices():
     return {
         "configured": bool(os.getenv("OPENAI_API_KEY")),
         "model": GPT_IMAGE_MODEL,
+        "quality": GPT_IMAGE_QUALITY,
+        "complexity": GPT_IMAGE_COMPLEXITY,
         "price_mode": "actual_usage_x2",
         "markup_multiplier": MARKUP_MULTIPLIER,
         "max_charge_usd": round(pricing["max_charge"], 4),
@@ -499,30 +611,24 @@ async def realism_image_edit(
     # Предварительная проверка баланса до платного запроса OpenAI.
     check_balance(db, user_id, pricing["max_charge"])
 
-    image_data = await image.read()
+    image_data = await image.read(MAX_UPLOAD_BYTES + 1)
+    if len(image_data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Размер исходного файла превышает 50 МБ.")
 
-    image_mime, image_name = check_image(
-        image_data,
-        image.filename or "input.jpg",
-    )
+    image_data, image_mime, image_name = check_image(image_data, image.filename or "input.jpg")
 
     reference_data = None
     reference_name = None
     reference_mime = None
 
     if reference is not None and reference.filename:
-        reference_data = await reference.read()
+        reference_data = await reference.read(MAX_UPLOAD_BYTES + 1)
+        if len(reference_data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Размер второго файла превышает 50 МБ.")
+        reference_data, reference_mime, reference_name = check_image(reference_data, reference.filename)
 
-        reference_mime, reference_name = check_image(
-            reference_data,
-            reference.filename,
-        )
-
-        if len(image_data) + len(reference_data) > MAX_IMAGE_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="Два изображения вместе превышают 20 МБ.",
-            )
+    if len(image_data) + (len(reference_data) if reference_data else 0) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Подготовленные изображения вместе превышают 80 МБ. Уменьшите суммарный размер исходников без снижения их разрешения.")
 
     result = await asyncio.to_thread(
         call_openai,
@@ -533,6 +639,8 @@ async def realism_image_edit(
         reference_data,
         reference_name,
         reference_mime,
+        size=recommended_output_size(reference_data or image_data),
+        safety_identifier=hashlib.sha256(str(user_id).encode("utf-8")).hexdigest(),
     )
 
     # Рассчитываем фактическую себестоимость по usage OpenAI.
@@ -560,6 +668,7 @@ async def realism_image_edit(
         "success": True,
         "image_base64": result["image_base64"],
         "mime": result["mime"],
+        "mime_type": result["mime"],
         "price_usd": price,
         "provider_cost_usd": billing["provider_cost_usd"],
         "markup_multiplier": MARKUP_MULTIPLIER,
@@ -569,4 +678,6 @@ async def realism_image_edit(
             "image_output_tokens": billing["image_output_tokens"],
         },
         "model": GPT_IMAGE_MODEL,
+        "quality": GPT_IMAGE_QUALITY,
+        "complexity": GPT_IMAGE_COMPLEXITY,
     }
