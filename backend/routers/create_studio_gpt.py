@@ -226,12 +226,12 @@ def calculate_user_price(usage: dict, pricing: dict) -> dict:
         )
 
     input_details = usage.get("input_tokens_details") or {}
-    output_details = usage.get("output_tokens_details") or {}
+    output_details = usage.get("output_tokens_details")
 
-    if not isinstance(input_details, dict) or not isinstance(output_details, dict):
+    if not isinstance(input_details, dict):
         raise HTTPException(
             status_code=502,
-            detail="OpenAI вернул некорректные данные о расходе токенов.",
+            detail="OpenAI вернул некорректные данные о входных токенах.",
         )
 
     image_input_tokens = read_token_count(
@@ -244,17 +244,42 @@ def calculate_user_price(usage: dict, pricing: dict) -> dict:
         "input_tokens_details.text_tokens",
     )
 
-    image_output_tokens = read_token_count(
-        output_details.get("image_tokens"),
-        "output_tokens_details.image_tokens",
+    # В Images API output_tokens_details необязателен.
+    # GPT Image создаёт изображение, поэтому при отсутствии детализации
+    # обязательное usage.output_tokens учитываем как image tokens.
+    total_output_tokens = read_token_count(
+        usage.get("output_tokens"),
+        "output_tokens",
     )
 
-    # Для текущей схемы Images API ожидается генерация изображения.
-    # Неизвестный тип выходных токенов нельзя молча считать бесплатным.
-    text_output_tokens = read_token_count(
-        output_details.get("text_tokens", 0),
-        "output_tokens_details.text_tokens",
-    )
+    if output_details is None:
+        image_output_tokens = total_output_tokens
+        text_output_tokens = 0
+    else:
+        if not isinstance(output_details, dict):
+            raise HTTPException(
+                status_code=502,
+                detail="OpenAI вернул некорректную детализацию выходных токенов.",
+            )
+
+        text_output_tokens = read_token_count(
+            output_details.get("text_tokens", 0),
+            "output_tokens_details.text_tokens",
+        )
+
+        if output_details.get("image_tokens") is None:
+            image_output_tokens = total_output_tokens - text_output_tokens
+        else:
+            image_output_tokens = read_token_count(
+                output_details.get("image_tokens"),
+                "output_tokens_details.image_tokens",
+            )
+
+        if image_output_tokens < 0:
+            raise HTTPException(
+                status_code=502,
+                detail="OpenAI вернул противоречивые данные о выходных токенах.",
+            )
 
     if text_output_tokens:
         raise HTTPException(
