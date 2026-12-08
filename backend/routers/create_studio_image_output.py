@@ -79,9 +79,21 @@ def validate_output_settings(raw: str | dict | None) -> dict | None:
     }
     if settings["printSize"] not in {*PRINT_SIZES_MM, "Пользовательский"}:
         raise ValueError("Недопустимый размер печати")
-    if settings["platform"] == "print" and settings["printSize"] == "Пользовательский":
-        if settings["customWidth"] <= 0 or settings["customHeight"] <= 0:
-            raise ValueError("Ширина и высота печати должны быть больше нуля")
+    if settings["platform"] == "print":
+        if settings["printSize"] == "Пользовательский":
+            width_mm, height_mm = settings["customWidth"], settings["customHeight"]
+        else:
+            width_mm, height_mm = PRINT_SIZES_MM[settings["printSize"]]
+        target_width_px = int(round(width_mm / 25.4 * settings["dpi"]))
+        target_height_px = int(round(height_mm / 25.4 * settings["dpi"]))
+        target_pixels = target_width_px * target_height_px
+        if target_pixels > MAX_OUTPUT_PIXELS:
+            raise ValueError(
+                f"Выбранный формат печати требует {target_width_px:,} × {target_height_px:,} пикселей "
+                f"({target_pixels / 1_000_000:.1f} Мп). Лимит сервиса — "
+                f"{MAX_OUTPUT_PIXELS / 1_000_000:.0f} Мп. Уменьшите DPI или размер листа. "
+                "Проверка выполнена до платной генерации GPT Image."
+            )
     return settings
 
 
