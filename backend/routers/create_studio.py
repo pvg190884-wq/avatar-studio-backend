@@ -1,3 +1,4 @@
+
 """
 Create Studio: правка фото по тексту и оживление кадра в видео.
 Движок: ComfyUI на RunPod Serverless (воркер create-studio-worker).
@@ -25,6 +26,7 @@ from auth_utils import get_current_user_id
 from database import get_db, CreateStudioJob, User, Charge
 from routers.create_studio_kb import KB_TEXT
 from routers.runpod_avatar import HEADERS, UNLIMITED_USER_IDS, runpod_post
+from routers.create_studio_image_output import apply_output_settings, validate_output_settings
 
 RUNPOD_CREATE_ENDPOINT_ID = os.getenv("RUNPOD_CREATE_ENDPOINT_ID")
 CREATE_BASE_URL = f"https://api.runpod.ai/v2/{RUNPOD_CREATE_ENDPOINT_ID}"
@@ -351,6 +353,7 @@ async def _dispatch_next(db: Session) -> None:
             task_input = json.loads(row.input_data or "{}")
             if not task_input:
                 raise ValueError("В очереди отсутствуют данные задания")
+            postprocess_settings = task_input.pop("_postprocess", None)
 
             row.status = "SUBMITTING"
             row.updated_at = datetime.utcnow()
@@ -371,7 +374,10 @@ async def _dispatch_next(db: Session) -> None:
                 return
 
             row.runpod_job_id = runpod_id
-            row.input_data = None
+            row.input_data = (
+                json.dumps({"_postprocess": postprocess_settings}, ensure_ascii=False)
+                if postprocess_settings else None
+            )
             row.status = "IN_QUEUE"
             row.updated_at = datetime.utcnow()
             db.commit()
@@ -391,13 +397,16 @@ async def _dispatch_next(db: Session) -> None:
             ):
                 failed.status = "FAILED"
                 failed.reserved_usd = 0.0
+                failed.input_data = None
                 failed.error = str(exc)[:1000]
                 failed.updated_at = datetime.utcnow()
                 db.commit()
 
             # После ошибки пропускаем это задание и пытаемся запустить следующее.
             await _dispatch_next_unlocked(db)
-            async def _dispatch_next_unlocked(db: Session) -> None:
+
+
+async def _dispatch_next_unlocked(db: Session) -> None:
     """Внутренний запуск следующего задания, когда блокировка очереди уже удерживается."""
     running = (
         db.query(CreateStudioJob)
@@ -428,6 +437,7 @@ async def _dispatch_next(db: Session) -> None:
         task_input = json.loads(row.input_data or "{}")
         if not task_input:
             raise ValueError("В очереди отсутствуют данные задания")
+        postprocess_settings = task_input.pop("_postprocess", None)
 
         row.status = "SUBMITTING"
         row.updated_at = datetime.utcnow()
@@ -444,7 +454,10 @@ async def _dispatch_next(db: Session) -> None:
 
         if row:
             row.runpod_job_id = runpod_id
-            row.input_data = None
+            row.input_data = (
+                json.dumps({"_postprocess": postprocess_settings}, ensure_ascii=False)
+                if postprocess_settings else None
+            )
             row.status = "IN_QUEUE"
             row.updated_at = datetime.utcnow()
             db.commit()
@@ -464,6 +477,7 @@ async def _dispatch_next(db: Session) -> None:
         ):
             failed.status = "FAILED"
             failed.reserved_usd = 0.0
+            failed.input_data = None
             failed.error = str(exc)[:1000]
             failed.updated_at = datetime.utcnow()
             db.commit()
@@ -492,11 +506,16 @@ async def image_edit(
     reference: UploadFile = File(None),
     prompt: str = Form(...),
     consent: bool = Form(False),
+    settings: str = Form("{}"),
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
     _check_consent(consent)
     prompt = _check_prompt(prompt)
+    try:
+        postprocess_settings = validate_output_settings(settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     data = await image.read()
     data = _check_image(data, image.filename)
@@ -507,6 +526,10 @@ async def image_edit(
         "image_base64": base64.b64encode(data).decode("ascii"),
         "lightning": True,
     }
+    if postprocess_settings:
+        # Служебные параметры не отправляются в ComfyUI:
+        # диспетчер сохранит их отдельно, без base64-фотографий.
+        task_input["_postprocess"] = postprocess_settings
 
     if reference is not None and reference.filename:
         ref_data = await reference.read()
@@ -608,12 +631,20 @@ async def image_to_video(
 
 
 def _done(job_id: str, row: CreateStudioJob) -> dict:
-    return {
+    result = {
         "job_id": job_id,
         "status": "COMPLETED",
         "kind": row.job_type,
         "result_url": f"/api/create/result/{job_id}",
     }
+    try:
+        saved = json.loads(row.input_data or "{}")
+        output_info = saved.get("_output_info") if isinstance(saved, dict) else None
+        if isinstance(output_info, dict):
+            result["output_info"] = output_info
+    except (TypeError, ValueError):
+        pass
+    return result
 
 
 def _fail_job(
@@ -862,25 +893,48 @@ async def get_status(
         mime = output.get("mime") or (
             "video/mp4" if row.job_type == "video" else "image/png"
         )
+        path = None
+        output_info = None
+        try:
+            file_bytes = base64.b64decode(b64, validate=True)
+            saved_state = json.loads(row.input_data or "{}")
+            postprocess_settings = (
+                saved_state.get("_postprocess")
+                if isinstance(saved_state, dict) else None
+            )
 
-        ext = {
-            "video/mp4": "mp4",
-            "image/png": "png",
-            "image/jpeg": "jpg",
-            "image/webp": "webp",
-        }.get(mime, "bin")
+            if row.job_type == "image" and postprocess_settings:
+                file_bytes, mime, ext, output_info = await asyncio.to_thread(
+                    apply_output_settings, file_bytes, postprocess_settings
+                )
+            else:
+                ext = {
+                    "video/mp4": "mp4",
+                    "image/png": "png",
+                    "image/jpeg": "jpg",
+                    "image/webp": "webp",
+                }.get(mime, "bin")
 
-        path = os.path.join(
-            OUTPUT_DIR,
-            f"create_{job_id}.{ext}",
-        )
+            path = os.path.join(OUTPUT_DIR, f"create_{job_id}.{ext}")
+            with open(path, "wb") as result_file:
+                result_file.write(file_bytes)
 
-        def _write_file():
-            file_bytes = base64.b64decode(b64)
-            with open(path, "wb") as f:
-                f.write(file_bytes)
-
-        await asyncio.to_thread(_write_file)
+            if output_info:
+                row.input_data = json.dumps(
+                    {
+                        "_postprocess": postprocess_settings,
+                        "_output_info": output_info,
+                    },
+                    ensure_ascii=False,
+                )
+                db.commit()
+        except Exception as exc:
+            if path and os.path.exists(path):
+                os.remove(path)
+            reason = f"Не удалось подготовить итоговый файл: {str(exc)[:400]}. Деньги не списаны."
+            _fail_job(db, job_id, "FAILED", reason)
+            await _dispatch_next(db)
+            raise HTTPException(status_code=422, detail=reason)
 
         exec_s = float(data.get("executionTime") or 0) / 1000.0
         delay_s = float(data.get("delayTime") or 0) / 1000.0
@@ -919,7 +973,9 @@ async def get_status(
         "job_id": job_id,
         "status": status or "IN_PROGRESS",
     }
-    @router.get("/result/{job_id}")
+
+
+@router.get("/result/{job_id}")
 async def get_result(
     job_id: str,
     user_id: str = Depends(get_current_user_id),
