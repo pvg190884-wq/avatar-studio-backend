@@ -1,8 +1,9 @@
 """
 Avatar Studio / Create Studio — подключение к общей базе данных PostgreSQL.
 
-Существующие таблицы Avatar Studio сохранены. Create Studio хранит очередь,
-резерв баланса и состояние RunPod-задач в отдельной таблице create_studio_jobs.
+Существующие таблицы Avatar Studio сохранены. Create Studio хранит очередь
+RunPod в create_studio_jobs, а независимую очередь GPT Image — в
+gpt_image_jobs. Новая таблица создаётся через Base.metadata.create_all().
 """
 import os
 from datetime import datetime
@@ -101,6 +102,31 @@ class CreateStudioJob(Base):
 
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
     updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    completed_at = Column(DateTime, nullable=True)
+
+
+class GPTImageJob(Base):
+    """Persistent queue for GPT Image 2.6 batch generation jobs."""
+    __tablename__ = "gpt_image_jobs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    job_id = Column(String(64), unique=True, index=True, nullable=False)
+    user_id = Column(String, index=True, nullable=False)
+    job_kind = Column(String(32), nullable=False, default="template")
+    status = Column(String(32), index=True, nullable=False, default="QUEUED")
+    input_data = Column(Text, nullable=True)
+    output_path = Column(Text, nullable=True)
+    output_mime = Column(String(64), nullable=True)
+    output_info = Column(Text, nullable=True)
+    price_usd = Column(Float, nullable=False, default=0.0)
+    provider_cost_usd = Column(Float, nullable=False, default=0.0)
+    reserved_usd = Column(Float, nullable=False, default=0.0)
+    charged = Column(Integer, nullable=False, default=0)
+    usage_data = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
 
 
