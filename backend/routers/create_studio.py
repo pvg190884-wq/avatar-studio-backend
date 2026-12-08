@@ -1,4 +1,3 @@
-
 """
 Create Studio: правка фото по тексту и оживление кадра в видео.
 Движок: ComfyUI на RunPod Serverless (воркер create-studio-worker).
@@ -115,8 +114,8 @@ def _check_image(data: bytes, filename: str = "") -> bytes:
     """
     Проверяет JPG/PNG/WEBP или проявляет RAW в JPEG через LibRaw.
 
-    Возвращает исходные байты для обычных изображений и JPEG-байты
-    для RAW-файлов. Исходный файл пользователя не изменяется.
+    RAW читается непосредственно из памяти через RawPy.open_buffer().
+    Исходный файл пользователя не изменяется.
     """
     if not data:
         raise HTTPException(status_code=400, detail="Пустой файл")
@@ -150,17 +149,21 @@ def _check_image(data: bytes, filename: str = "") -> bytes:
             ),
         )
 
+    raw = None
+
     try:
         import rawpy
         from PIL import Image
 
-        with rawpy.imread(io.BytesIO(data)) as raw:
-            rgb = raw.postprocess(
-                use_camera_wb=True,
-                no_auto_bright=True,
-                output_bps=8,
-                half_size=False,
-            )
+        raw = rawpy.RawPy()
+        raw.open_buffer(data)
+
+        rgb = raw.postprocess(
+            use_camera_wb=True,
+            no_auto_bright=True,
+            output_bps=8,
+            half_size=False,
+        )
 
         output = io.BytesIO()
         Image.fromarray(rgb).save(
@@ -189,6 +192,13 @@ def _check_image(data: bytes, filename: str = "") -> bytes:
                 "версией LibRaw. Попробуйте экспортировать снимок в JPEG."
             ),
         )
+
+    finally:
+        if raw is not None:
+            try:
+                raw.close()
+            except Exception:
+                pass
 
 
 def _cleanup():
@@ -387,9 +397,7 @@ async def _dispatch_next(db: Session) -> None:
 
             # После ошибки пропускаем это задание и пытаемся запустить следующее.
             await _dispatch_next_unlocked(db)
-
-
-async def _dispatch_next_unlocked(db: Session) -> None:
+            async def _dispatch_next_unlocked(db: Session) -> None:
     """Внутренний запуск следующего задания, когда блокировка очереди уже удерживается."""
     running = (
         db.query(CreateStudioJob)
@@ -911,9 +919,7 @@ async def get_status(
         "job_id": job_id,
         "status": status or "IN_PROGRESS",
     }
-
-
-@router.get("/result/{job_id}")
+    @router.get("/result/{job_id}")
 async def get_result(
     job_id: str,
     user_id: str = Depends(get_current_user_id),
