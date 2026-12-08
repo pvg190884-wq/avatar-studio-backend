@@ -1,4 +1,3 @@
-
 """
 Avatar Studio — облачный бэкенд (прокси к RunPod Serverless).
 Разворачивается на Railway.
@@ -38,7 +37,8 @@ except Exception as e:
     traceback.print_exc()
 
 
-# Новый отдельный раздел GPT Image — «Фотореализм».
+# Отдельный GPT Image — режим «Фотореализм».
+# Имя импорта соответствует routers/create_studio_gpt.py.
 try:
     from routers.create_studio_gpt import router as create_studio_gpt_router
 except Exception as e:
@@ -89,11 +89,11 @@ if ai_router is not None:
 if support_router is not None:
     app.include_router(support_router)
 
-# Существующий Create Studio.
+# Существующий Create Studio (Qwen/Wan) — не заменяется GPT Image.
 if create_studio_router is not None:
     app.include_router(create_studio_router)
 
-# Новый GPT Image.
+# Новый маршрут GPT Image подключается отдельно.
 if create_studio_gpt_router is not None:
     app.include_router(create_studio_gpt_router)
 
