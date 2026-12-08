@@ -1,41 +1,46 @@
-
 """
-Avatar Studio — подключение к базе данных.
-PostgreSQL через DATABASE_URL, SQLite для локальной разработки.
+Avatar Studio / Create Studio — подключение к общей базе данных PostgreSQL.
+
+Существующие таблицы Avatar Studio сохранены. Create Studio хранит очередь,
+резерв баланса и состояние RunPod-задач в отдельной таблице create_studio_jobs.
 """
 import os
 from datetime import datetime
 
 from sqlalchemy import (
-    create_engine, Column, Integer, String, Float, DateTime, Text,
-    Index
+    create_engine,
+    Column,
+    Integer,
+    String,
+    Float,
+    DateTime,
+    Text,
 )
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./local_dev.db")
-
+# Railway иногда отдаёт URL со схемой postgres:// вместо postgresql://.
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-engine_options = {}
-if DATABASE_URL.startswith("sqlite"):
-    engine_options["connect_args"] = {"check_same_thread": False}
-
-engine = create_engine(DATABASE_URL, **engine_options)
+engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 
 class User(Base):
     __tablename__ = "users"
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(String, unique=True, index=True, nullable=False)
     balance_usd = Column(Float, default=0.0)
 
 
 class Deposit(Base):
+    """Единая таблица пополнений: Crypto Pay и ручное подтверждение СБП."""
     __tablename__ = "deposits"
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(String, index=True, nullable=False)
     method = Column(String, nullable=False)
@@ -49,7 +54,9 @@ class Deposit(Base):
 
 
 class Charge(Base):
+    """Журнал списаний со общего баланса."""
     __tablename__ = "charges"
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(String, index=True, nullable=False)
     product = Column(String, nullable=False)
@@ -61,7 +68,9 @@ class Charge(Base):
 
 
 class Subscription(Base):
+    """Подписки на продукты."""
     __tablename__ = "subscriptions"
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(String, index=True, nullable=False)
     product = Column(String, index=True, nullable=False)
@@ -70,41 +79,33 @@ class Subscription(Base):
 
 
 class CreateStudioJob(Base):
-    """
-    Постоянное хранение заданий Create Studio.
-    Позволяет восстановить состояние очереди после перезапуска backend.
-    """
+    """Постоянное состояние задания Create Studio и резерв его стоимости."""
     __tablename__ = "create_studio_jobs"
 
     id = Column(Integer, primary_key=True, index=True)
-    job_id = Column(String, unique=True, index=True, nullable=False)
+    job_id = Column(String(64), unique=True, index=True, nullable=False)
     user_id = Column(String, index=True, nullable=False)
+    job_type = Column(String(32), nullable=False)
+    status = Column(String(32), index=True, nullable=False, default="QUEUED")
+    runpod_job_id = Column(String(128), nullable=True, index=True)
 
-    job_type = Column(String, nullable=False)
-    status = Column(String, index=True, nullable=False, default="QUEUED")
-
-    runpod_job_id = Column(String, nullable=True, index=True)
+    # JSON запроса может временно содержать base64 изображений до передачи в RunPod.
+    # Text нужен здесь намеренно: два фото могут занимать значительно больше 255 символов.
     input_data = Column(Text, nullable=True)
     output_path = Column(Text, nullable=True)
 
     price_usd = Column(Float, nullable=False, default=0.0)
     reserved_usd = Column(Float, nullable=False, default=0.0)
     charged = Column(Integer, nullable=False, default=0)
-
     error = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
-    updated_at = Column(DateTime, default=datetime.utcnow)
+
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
     completed_at = Column(DateTime, nullable=True)
 
 
-Index(
-    "ix_create_studio_jobs_user_status",
-    CreateStudioJob.user_id,
-    CreateStudioJob.status,
-)
-
-
 def init_db():
+    """Создаёт отсутствующие таблицы. Существующие таблицы не пересоздаются."""
     Base.metadata.create_all(bind=engine)
 
 
