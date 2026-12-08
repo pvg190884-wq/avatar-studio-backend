@@ -47,6 +47,21 @@ except Exception as e:
     traceback.print_exc()
 
 
+# Отдельная постоянная GPT-очередь для пакетного режима «Тираж».
+try:
+    from routers.create_studio_gpt_batch import (
+        router as create_studio_gpt_batch_router,
+        start_gpt_image_worker,
+        stop_gpt_image_worker,
+    )
+except Exception as e:
+    create_studio_gpt_batch_router = None
+    start_gpt_image_worker = None
+    stop_gpt_image_worker = None
+    print(f"ВНИМАНИЕ: GPT Image очередь «Тираж» не загружена: {e!r}")
+    traceback.print_exc()
+
+
 app = FastAPI(title="Avatar Studio Backend (Cloud)")
 
 
@@ -97,10 +112,21 @@ if create_studio_router is not None:
 if create_studio_gpt_router is not None:
     app.include_router(create_studio_gpt_router)
 
+if create_studio_gpt_batch_router is not None:
+    app.include_router(create_studio_gpt_batch_router)
+
 
 @app.on_event("startup")
 async def on_startup():
     init_db()
+    if start_gpt_image_worker is not None:
+        await start_gpt_image_worker()
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    if stop_gpt_image_worker is not None:
+        await stop_gpt_image_worker()
 
 
 @app.get("/health")
