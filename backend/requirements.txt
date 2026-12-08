@@ -8,5 +8,5 @@ psycopg2-binary
 mutagen
 imageio-ffmpeg
 openai
-rawpy
-Pillow
+Pillow>=10.3.0
+rawpy>=0.21.0
