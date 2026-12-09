@@ -1,4 +1,3 @@
-
 """
 Отдельный GPT Image-маршрут для раздела «Фотореализм».
 Существующие Qwen/Wan и RunPod-маршруты не изменяет.
@@ -498,17 +497,17 @@ def call_openai(
             headers=headers,
             data=payload,
             files=files,
-            timeout=300,
+            timeout=600,
         )
     except requests.exceptions.Timeout:
         raise HTTPException(
             status_code=504,
-            detail="GPT Image не ответил вовремя. Попробуйте ещё раз.",
+            detail="Время ожидания Images API истекло после отправки запроса. Результат и списание не подтверждены; не запускайте повторно до проверки Usage.",
         )
     except requests.exceptions.RequestException:
         raise HTTPException(
             status_code=502,
-            detail="Не удалось связаться с OpenAI.",
+            detail="Соединение с Images API прервалось после начала запроса. Результат и списание не подтверждены; повтор запрещён до проверки Usage.",
         )
 
     if response.status_code == 401:
@@ -519,19 +518,32 @@ def call_openai(
 
     if response.status_code == 429:
         raise HTTPException(
-            status_code=503,
-            detail="Лимит запросов OpenAI или API-баланс исчерпан.",
+            status_code=429,
+            detail="OpenAI отклонил запрос из-за rate limit или лимита API-баланса. Запрос не повторяется автоматически.",
         )
 
-    if response.status_code >= 400:
+    if 400 <= response.status_code < 500 and response.status_code != 408:
+        # A concrete 4xx response is an explicit provider rejection, unlike a
+        # transport timeout or 5xx. Keep it a definite failure, not UNKNOWN.
         print(
-            "GPT Image API error:",
+            "GPT Image API rejected request:",
+            response.status_code,
+            response.text[:1000],
+        )
+        raise HTTPException(
+            status_code=422,
+            detail=f"OpenAI отклонил запрос Images API (HTTP {response.status_code}): {response.text[:700]}",
+        )
+
+    if response.status_code == 408 or response.status_code >= 500:
+        print(
+            "GPT Image API returned an ambiguous server response:",
             response.status_code,
             response.text[:1000],
         )
         raise HTTPException(
             status_code=502,
-            detail="OpenAI не смог обработать фотографию. Деньги не списаны.",
+            detail=f"OpenAI вернул неоднозначный ответ Images API (HTTP {response.status_code}). Не повторяйте запрос до проверки Usage.",
         )
 
     try:
