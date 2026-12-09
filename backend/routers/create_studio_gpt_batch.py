@@ -68,9 +68,9 @@ STALE_JOB_MINUTES = int(os.getenv("GPT_IMAGE_STALE_JOB_MINUTES", "20"))
 _WORKER_LOCK = asyncio.Lock()
 _WORKER_TASK = None
 
-# Chunked contact-sheet upload: keep each HTTP request comfortably below
-# Railway's five-minute request-body timeout. RAW originals are kept intact
-# in PostgreSQL chunks until the free contact sheet has been assembled.
+# Contact-sheet upload receives only small JPEG/PNG/WebP previews prepared in
+# the browser. RAW originals never traverse this endpoint, avoiding long Railway
+# request uploads. Original RAW files remain available to template-generation jobs.
 CONTACT_SHEET_CHUNK_BYTES = int(os.getenv("GPT_CONTACT_SHEET_CHUNK_BYTES", str(4 * 1024 * 1024)))
 CONTACT_SHEET_CHUNK_BYTES = min(max(CONTACT_SHEET_CHUNK_BYTES, 1 * 1024 * 1024), 8 * 1024 * 1024)
 CONTACT_SHEET_MAX_TOTAL_BYTES = 150 * 1024 * 1024
@@ -84,6 +84,22 @@ CONTACT_SHEET_RAW_EXTENSIONS = {
 }
 CONTACT_SHEET_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
+# These server-side instructions are appended after the editable template prompt.
+# The original portrait is authoritative; identity boards are supplementary only.
+FACE_IDENTITY_LOCK_WITH_BOARD = """
+
+ОБЯЗАТЕЛЬНЫЙ ПРИОРИТЕТ — СОХРАНЕНИЕ ЛИЧНОСТИ. Изображение 1 — оригинальная фотография выбранного главного фото; это абсолютный и главный источник лица. Изображение 2 — дополнительный эталон/контактный лист того же человека; он подтверждает внешность, но не имеет права переопределять оригинальное лицо. Последнее изображение — только референс сцены, позы, одежды и композиции; никогда не копируй с него лицо или внешность другого человека. Сохрани лицо максимально точно и без изменений: овал, геометрию, пропорции, расстояние между глазами, форму глаз и век, брови, нос, губы, рот, скулы, челюсть, подбородок, уши, линию роста волос, возраст, оттенок и реальную микротекстуру кожи, родинки, асимметрию и индивидуальные особенности. Запрещены beautification, face slimming, омоложение, старение, изменение симметрии, ретушь, сглаживание кожи, изменение макияжа или реконструкция другого лица. Не усредняй черты и не подменяй человека. Меняй только необходимые для сцены позу, одежду и окружение. Если указания сцены конфликтуют с точным сходством, всегда выбирай сохранение лица. Результат — естественная фотография реального человека, без CGI и стилизованного вида.
+""".strip()
+
+FACE_IDENTITY_LOCK_PRIMARY_ONLY = """
+
+ОБЯЗАТЕЛЬНЫЙ ПРИОРИТЕТ — СОХРАНЕНИЕ ЛИЧНОСТИ. Изображение 1 — оригинальная фотография выбранного главного фото и абсолютный источник лица; изображение 2 — только сцена. Не копируй лицо или внешность людей со сцены. Сохрани лицо первого изображения максимально точно: овал, геометрию, пропорции, расстояние между глазами, форму глаз и век, брови, нос, губы, рот, скулы, челюсть, подбородок, уши, линию роста волос, возраст, тон и микротекстуру кожи, асимметрию и индивидуальные особенности. Не омолаживай, не старь, не приукрашивай, не стройни лицо, не симметризируй, не ретушируй, не разглаживай кожу и не меняй причёску. Не усредняй черты и не создавай нового человека. Меняй только позу, одежду и окружение по сцене; если сцена конфликтует с точным сходством, приоритет всегда у сохранения лица. Итог — естественная фотография.
+""".strip()
+
+FACE_IDENTITY_REFERENCE_LOCK = """
+
+ОБЯЗАТЕЛЬНО СОХРАНИ ИСХОДНУЮ ВНЕШНОСТЬ. Все кадры показывают одного и того же реального человека. Это подготовка технического эталона, а не улучшение или художественная переработка. Не усредняй черты между кадрами и не создавай новое лицо. Максимально сохрани в каждом кадре исходные геометрию и овал лица, пропорции, глаза, нос, губы, челюсть, возраст, оттенок и микротекстуру кожи, естественную асимметрию, родинки, причёску и индивидуальные признаки. Запрещены ретушь, beautification, омоложение, старение, slimming, симметризация, сглаживание кожи, изменение макияжа, волос или формы лица. Не выдумывай ракурсы, выражения, детали или черты, которых нет в исходниках. Размести исходные фотографии в нейтральной сетке, сохранив каждую максимально близко к оригиналу. При любом конфликте выбирай точность исходных фото, а не эстетизацию.
+""".strip()
 
 class OpenAIBatchRejected(Exception):
     """A definite 4xx rejection before a Batch was accepted by OpenAI."""
@@ -597,16 +613,21 @@ def _reserve_series_jobs(
                     job_ids=json.dumps(job_ids),
                     input_data=json.dumps(
                         {
+                            "primary": ({
+                                "name": tasks[0]["primary"]["name"],
+                                "mime": tasks[0]["primary"]["mime"],
+                                "data": base64.b64encode(tasks[0]["primary"]["data"]).decode("ascii"),
+                            } if tasks[0].get("primary") else None),
                             "identity": {
-                                "name": tasks[0]["images"][0]["name"],
-                                "mime": tasks[0]["images"][0]["mime"],
-                                "data": base64.b64encode(tasks[0]["images"][0]["data"]).decode("ascii"),
+                                "name": tasks[0]["identity"]["name"],
+                                "mime": tasks[0]["identity"]["mime"],
+                                "data": base64.b64encode(tasks[0]["identity"]["data"]).decode("ascii"),
                             },
                             "scenes": [
                                 {
-                                    "name": task["images"][1]["name"],
-                                    "mime": task["images"][1]["mime"],
-                                    "data": base64.b64encode(task["images"][1]["data"]).decode("ascii"),
+                                    "name": task["scene"]["name"],
+                                    "mime": task["scene"]["mime"],
+                                    "data": base64.b64encode(task["scene"]["data"]).decode("ascii"),
                                 }
                                 for task in tasks
                             ],
@@ -842,8 +863,9 @@ def _reserve_and_create_job(
     images: list[dict],
     settings: dict | None,
     pricing: dict,
+    job_id: str | None = None,
 ) -> str:
-    job_id = uuid.uuid4().hex
+    job_id = job_id or uuid.uuid4().hex
     reserve_amount = float(pricing["max_charge"])
 
     try:
@@ -903,7 +925,7 @@ def _reserve_and_create_job(
                 for item in images
             ],
             "settings": settings,
-            "quality": _quality_for_settings(settings),
+            "quality": "max" if job_kind == "collage" else _quality_for_settings(settings),
             "complexity": _complexity_for_settings(settings),
         }
         db.add(
@@ -970,6 +992,7 @@ async def enqueue_gpt_image_job(
     consent: bool = Form(False),
     settings: str = Form("{}"),
     job_kind: str = Form("template"),
+    client_request_id: str = Form(""),
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
@@ -982,6 +1005,23 @@ async def enqueue_gpt_image_job(
 
     if job_kind not in {"collage", "template"}:
         raise HTTPException(status_code=400, detail="Неизвестный тип GPT Image задания.")
+    if job_kind == "collage":
+        # Identity-board protection is server-side and cannot be removed by a client prompt.
+        prompt += "\n\n" + FACE_IDENTITY_REFERENCE_LOCK
+
+    # The browser reuses one stable ID on retries, so a lost HTTP response cannot
+    # accidentally create a second paid identity-reference generation.
+    client_request_id = (client_request_id or "").strip()
+    requested_job_id = None
+    if client_request_id:
+        if len(client_request_id) > 64 or not client_request_id.replace("-", "").isalnum():
+            raise HTTPException(status_code=400, detail="Некорректный идентификатор запроса.")
+        existing = db.query(GPTImageJob).filter(GPTImageJob.job_id == client_request_id).first()
+        if existing is not None:
+            if existing.user_id != user_id:
+                raise HTTPException(status_code=409, detail="Идентификатор задания уже используется.")
+            return {"job_id": existing.job_id, "status": existing.status, "model": GPT_IMAGE_MODEL}
+        requested_job_id = client_request_id
 
     images = []
     if job_kind == "collage":
@@ -1022,6 +1062,7 @@ async def enqueue_gpt_image_job(
         images=images,
         settings=output_settings,
         pricing=pricing,
+        job_id=requested_job_id,
     )
     return {"job_id": job_id, "status": "QUEUED", "model": GPT_IMAGE_MODEL}
 
@@ -1171,10 +1212,10 @@ async def _process_one_job() -> bool:
                 return True
 
             try:
-                # Референс персонажа собирается на почти 4K листе 3:2.
-                # Для шаблонов соотношение сторон и размер результата
-                # рассчитываются по сцене (второе изображение).
-                quality = _quality_for_settings(settings)
+                # GPT-эталон личности собирается на почти 4K листе 3:2.
+                # Для шаблонов выходной размер рассчитывается по последнему входному
+                # изображению (сцене), а не по оригиналу лица или identity board.
+                quality = "max" if row.job_kind == "collage" else _quality_for_settings(settings)
                 complexity = _complexity_for_settings(settings)
                 output_size = (
                     "3520x2352"
@@ -1297,7 +1338,7 @@ async def start_contact_sheet_upload(
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
-    """Create a DB-backed resumable upload session for 1-5 original photos."""
+    """Create a resumable upload session for 1-5 browser-prepared image previews."""
     _check_consent(bool(payload.get("consent")))
     files = payload.get("files")
     if not isinstance(files, list) or not 1 <= len(files) <= CONTACT_SHEET_MAX_FILES:
@@ -1318,8 +1359,15 @@ async def start_contact_sheet_upload(
             raise HTTPException(status_code=400, detail=f"Файл {filename} пуст.")
         if size >= MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail=f"Файл {filename} должен быть меньше 50 МБ.")
-        if extension not in CONTACT_SHEET_IMAGE_EXTENSIONS | CONTACT_SHEET_RAW_EXTENSIONS:
-            raise HTTPException(status_code=400, detail=f"Формат файла {filename} не поддерживается.")
+        if extension not in CONTACT_SHEET_IMAGE_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Файл {filename} не является подготовленным JPEG/PNG/WEBP-превью. "
+                    "Полные RAW запрещено загружать через сборку контактного листа: "
+                    "извлеките встроенное JPEG-превью в браузере и повторите попытку."
+                ),
+            )
         total_bytes += size
         if total_bytes > CONTACT_SHEET_MAX_TOTAL_BYTES:
             raise HTTPException(status_code=413, detail="Общий размер исходников превышает 150 МБ.")
@@ -1340,7 +1388,7 @@ async def start_contact_sheet_upload(
         GPTContactSheetUpload.status.in_(("UPLOADING", "PROCESSING")),
     ).scalar() or 0
     if global_active >= 12:
-        raise HTTPException(status_code=429, detail="Сейчас сервер обрабатывает много RAW-загрузок. Повторите попытку немного позже.")
+        raise HTTPException(status_code=429, detail="Сейчас сервер собирает много контактных листов. Повторите попытку немного позже.")
 
     upload_id = uuid.uuid4().hex
     row = GPTContactSheetUpload(
@@ -1591,6 +1639,7 @@ async def create_free_contact_sheet(
 @router.post("/series")
 async def enqueue_gpt_image_series(
     identity_file: UploadFile = File(...),
+    primary_file: UploadFile = File(None),
     scene_files: list[UploadFile] = File(...),
     prompts_json: str = Form(...),
     consent: bool = Form(False),
@@ -1616,8 +1665,11 @@ async def enqueue_gpt_image_series(
         raise HTTPException(status_code=400, detail="Количество промптов должно совпадать с количеством сцен.")
 
     identity = await _consume_upload(identity_file)
+    primary = await _consume_upload(primary_file) if primary_file is not None and primary_file.filename else None
     scenes = []
-    total_payload_bytes = len(identity["data"])
+    total_payload_bytes = len(identity["data"]) + (len(primary["data"]) if primary else 0)
+    if total_payload_bytes > 150 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Общий размер оригинального фото и эталона личности превышает 150 МБ.")
     for upload in scene_files:
         if upload is None or not upload.filename:
             raise HTTPException(status_code=400, detail="Одна из фотографий сцены не выбрана.")
@@ -1632,18 +1684,23 @@ async def enqueue_gpt_image_series(
         if not isinstance(spec, dict):
             raise HTTPException(status_code=400, detail=f"Параметры задания {index + 1} имеют неверный формат.")
         prompt = _check_prompt(spec.get("prompt", ""))
+        # The face lock is not editable in the UI and is always appended server-side.
+        prompt += "\n\n" + (FACE_IDENTITY_LOCK_WITH_BOARD if primary else FACE_IDENTITY_LOCK_PRIMARY_ONLY)
         try:
             settings = validate_output_settings(spec.get("settings", {}))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        if len(identity["data"]) + len(scene["data"]) > MAX_IMAGE_BYTES:
-            raise HTTPException(status_code=413, detail=f"Референс и сцена задания {index + 1} вместе превышают лимит 80 МБ.")
+        image_inputs = ([primary] if primary else []) + [identity, scene]
+        if sum(len(item["data"]) for item in image_inputs) > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail=f"Оригинал лица, эталон и сцена задания {index + 1} вместе превышают лимит 80 МБ.")
         task_id = str(spec.get("task_id") or uuid.uuid4().hex)[:120]
         tasks.append({
             "task_id": task_id,
             "prompt": prompt,
             "settings": settings,
-            "images": [identity, scene],
+            "images": image_inputs,
+            "primary": primary,
+            "identity": identity,
             "scene": scene,
             "quality": _quality_for_settings(settings),
             "complexity": _complexity_for_settings(settings),
@@ -1668,7 +1725,11 @@ async def enqueue_gpt_image_series(
     batch_input_file_id = None
     batch_tracker = db.query(GPTImageBatch).filter(GPTImageBatch.group_id == group_id).first()
     try:
-        # The identity/contact sheet is uploaded once and reused by every edit in this character series.
+        # Shared face sources are uploaded once and reused by every edit in this character series.
+        primary_file_id = None
+        if primary:
+            primary_file_id = _upload_openai_file(primary["data"], primary["name"], primary["mime"], "user_data")
+            uploaded_ids.append(primary_file_id)
         identity_file_id = _upload_openai_file(identity["data"], identity["name"], identity["mime"], "user_data")
         uploaded_ids.append(identity_file_id)
         scene_file_ids = []
@@ -1684,10 +1745,10 @@ async def enqueue_gpt_image_series(
             request_body = {
                 "model": GPT_IMAGE_MODEL,
                 "prompt": task["prompt"],
-                "images": [
-                    {"file_id": identity_file_id},
-                    {"file_id": scene_file_id},
-                ],
+                "images": (
+                    ([{"file_id": primary_file_id}] if primary_file_id else [])
+                    + [{"file_id": identity_file_id}, {"file_id": scene_file_id}]
+                ),
                 "quality": task["quality"],
                 "complexity": task["complexity"],
                 "size": size,
@@ -1800,6 +1861,7 @@ async def enqueue_gpt_image_series(
             _delete_openai_file(file_id)
         _delete_openai_file(batch_input_file_id)
         shared_payload = json.loads(batch_tracker.input_data or "{}") if batch_tracker else {}
+        primary_payload = shared_payload.get("primary") or None
         identity_payload = shared_payload.get("identity") or {}
         scene_payloads = shared_payload.get("scenes") or []
 
@@ -1843,9 +1905,10 @@ async def enqueue_gpt_image_series(
             row = db.query(GPTImageJob).filter(GPTImageJob.job_id == job_id).first()
             if row:
                 scene_payload = scene_payloads[index] if index < len(scene_payloads) else {}
+                fallback_images = ([primary_payload] if primary_payload else []) + [identity_payload, scene_payload]
                 row.input_data = json.dumps({
                     "prompt": task["prompt"],
-                    "images": [identity_payload, scene_payload],
+                    "images": fallback_images,
                     "settings": task["settings"],
                     "quality": task["quality"],
                     "complexity": task["complexity"],
