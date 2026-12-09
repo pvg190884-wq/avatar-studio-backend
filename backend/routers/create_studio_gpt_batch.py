@@ -1,12 +1,13 @@
 """Persistent GPT Image queue for the Create Studio "Тираж" workflow.
 
 The queue is separate from the RunPod/Qwen queue. It stores inputs and job
-state in PostgreSQL, processes one GPT Image job at a time per worker, applies
+state in PostgreSQL, processes GPT Image jobs with bounded concurrency, applies
 photographer export settings after generation, and charges only successful
 results using actual OpenAI token usage × 2.
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import json
 import hashlib
@@ -58,17 +59,20 @@ router = APIRouter(prefix="/api/create/gpt-batch", tags=["create-studio-gpt-batc
 OUTPUT_DIR = os.getenv("CREATE_OUTPUT_DIR", "data/outputs")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 MAX_ACTIVE_JOBS_PER_USER = int(os.getenv("GPT_IMAGE_MAX_ACTIVE_JOBS_PER_USER", "50"))
-# Cost-safety rollout: keep each submission small until real usage is re-verified.
-MAX_BATCH_JOBS_PER_SERIES = 1  # hard safety cap; do not make this configurable until real usage is reviewed
+# Legacy Batch endpoint stays available for old records only. The production
+# template flow uses the normal Images API queue below.
+MAX_BATCH_JOBS_PER_SERIES = 1
 MAX_ACTIVE_BATCH_SERIES_PER_USER = 1
+MAX_DIRECT_JOBS_PER_SERIES = 8
+MAX_DIRECT_SERIES_UPLOAD_BYTES = int(os.getenv("GPT_IMAGE_DIRECT_SERIES_MAX_UPLOAD_BYTES", str(40 * 1024 * 1024)))
+GPT_IMAGE_WORKER_CONCURRENCY = min(16, max(1, int(os.getenv("GPT_IMAGE_WORKER_CONCURRENCY", "8"))))
 WORKER_POLL_SECONDS = 1.0
 OPENAI_BATCH_POLL_SECONDS = max(15, int(os.getenv("GPT_IMAGE_BATCH_POLL_SECONDS", "30")))
 OPENAI_BATCH_ENABLED = os.getenv("GPT_IMAGE_OPENAI_BATCH_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"}
 OPENAI_API_ROOT = "https://api.openai.com/v1"
-ACTIVE_JOB_STATUSES = ("QUEUED", "IN_PROGRESS", "BATCH_PREPARING", "BATCH_SUBMITTED", "BATCH_IN_PROGRESS", "BATCH_SUBMISSION_UNKNOWN")
+ACTIVE_JOB_STATUSES = ("QUEUED", "IN_PROGRESS", "FINALIZING", "API_SUBMISSION_UNKNOWN", "BATCH_PREPARING", "BATCH_SUBMITTED", "BATCH_IN_PROGRESS", "BATCH_SUBMISSION_UNKNOWN")
 _LAST_BATCH_POLL = 0.0
 STALE_JOB_MINUTES = int(os.getenv("GPT_IMAGE_STALE_JOB_MINUTES", "20"))
-_WORKER_LOCK = asyncio.Lock()
 _WORKER_TASK = None
 
 # Contact-sheet upload receives only small JPEG/PNG/WebP previews prepared in
@@ -77,7 +81,7 @@ _WORKER_TASK = None
 CONTACT_SHEET_CHUNK_BYTES = int(os.getenv("GPT_CONTACT_SHEET_CHUNK_BYTES", str(4 * 1024 * 1024)))
 CONTACT_SHEET_CHUNK_BYTES = min(max(CONTACT_SHEET_CHUNK_BYTES, 1 * 1024 * 1024), 8 * 1024 * 1024)
 CONTACT_SHEET_MAX_TOTAL_BYTES = 150 * 1024 * 1024
-CONTACT_SHEET_MAX_FILES = 5
+CONTACT_SHEET_MAX_FILES = 4
 CONTACT_SHEET_UPLOAD_TTL_HOURS = 48
 CONTACT_SHEET_RAW_EXTENSIONS = {
     ".arw", ".cr2", ".cr3", ".nef", ".raf", ".orf", ".rw2", ".dng",
@@ -521,7 +525,7 @@ def _reserve_series_jobs(
     if not economy_mode:
         raise HTTPException(
             status_code=400,
-            detail="Обычная платная очередь отключена для шаблонов. Разрешён только OpenAI Batch API.",
+            detail="Этот legacy endpoint принимает только Batch-серии. Для новых тиражей используйте /direct-series.",
         )
     if len(tasks) > MAX_BATCH_JOBS_PER_SERIES:
         raise HTTPException(
@@ -898,11 +902,13 @@ def _poll_one_openai_batch(batch_row: GPTImageBatch) -> bool:
             current_batch.updated_at = datetime.utcnow()
             db.commit()
 
+        # Keep provider output/error files for audit and recovery. The previous
+        # cleanup deleted output_file_id immediately after finalization, making
+        # the OpenAI dashboard link return "No such File object". Source uploads
+        # and JSONL input are safe to remove after every line has been persisted.
         for file_id in json.loads(batch_row.image_file_ids or "[]"):
             _delete_openai_file(file_id)
         _delete_openai_file(batch_row.input_file_id)
-        _delete_openai_file(batch_row.output_file_id)
-        _delete_openai_file(batch_row.error_file_id)
         return True
     except Exception as exc:
         db.rollback()
@@ -920,6 +926,7 @@ def _poll_openai_batches_sync() -> int:
             .filter(GPTImageBatch.status.in_(
                 ("SUBMITTED", "QUEUED", "VALIDATING", "IN_PROGRESS", "FINALIZING", "CANCELLING", "SUBMISSION_UNKNOWN")
             ))
+            .filter(GPTImageBatch.input_data != DIRECT_QUEUE_TRACKER_MARKER)
             .order_by(GPTImageBatch.created_at.asc())
             .all()
         )
@@ -1043,9 +1050,13 @@ async def gpt_batch_prices():
         "price_mode": "actual_usage_x2",
         "batch_api_enabled": OPENAI_BATCH_ENABLED,
         "batch_discount_percent": 50,
-        "batch_only_for_templates": True,
+        "batch_only_for_templates": False,
         "standard_fallback_enabled": False,
-        "max_jobs_per_series": MAX_BATCH_JOBS_PER_SERIES,
+        "template_execution_mode": "standard_images_api_parallel",
+        "max_direct_templates_per_character": MAX_DIRECT_JOBS_PER_SERIES,
+        "max_direct_jobs_per_launch": 40,
+        "worker_concurrency": GPT_IMAGE_WORKER_CONCURRENCY,
+        "legacy_batch_max_jobs_per_series": MAX_BATCH_JOBS_PER_SERIES,
         "batch_completion_window": "24h",
         "quality_profiles": {"digital": "high", "print": "max"},
         "max_charge_usd_per_job": round(pricing["max_charge"], 4),
@@ -1084,15 +1095,9 @@ async def enqueue_gpt_image_job(
 
     if job_kind not in {"collage", "template"}:
         raise HTTPException(status_code=400, detail="Неизвестный тип GPT Image задания.")
-    if job_kind in {"template", "collage"}:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Обычная платная очередь отключена для шаблонов и контактных листов. "
-                "Контактный лист собирается программно; шаблоны запускаются только по одному через OpenAI Batch API. "
-                "Автоматический и стандартный платный повтор запрещены."
-            ),
-        )
+    # Template and collage jobs use the same persistent Images API worker as
+    # other GPT Image jobs. There is no Batch-to-Standard fallback: this is the
+    # primary production path and each job is submitted exactly once.
 
     # The browser reuses one stable ID on retries, so a lost HTTP response cannot
     # accidentally create a second paid identity-reference generation.
@@ -1112,8 +1117,8 @@ async def enqueue_gpt_image_job(
     if job_kind == "collage":
         if image is not None and image.filename:
             raise HTTPException(status_code=400, detail="Для коллажа используйте поле source_images.")
-        if not source_images or len(source_images) > 5:
-            raise HTTPException(status_code=400, detail="Для референса персонажа загрузите от 1 до 5 исходных фотографий.")
+        if not source_images or len(source_images) > 4:
+            raise HTTPException(status_code=400, detail="Для референса персонажа загрузите от 1 до 4 исходных фотографий.")
         for upload in source_images:
             if upload and upload.filename:
                 images.append(await _consume_upload(upload))
@@ -1126,8 +1131,8 @@ async def enqueue_gpt_image_job(
         if source_images:
             if image is not None and image.filename:
                 raise HTTPException(status_code=400, detail="Передавайте либо source_images, либо legacy image, не оба поля сразу.")
-            if len(source_images) > 5:
-                raise HTTPException(status_code=400, detail="Для одного персонажа допускается не более пяти исходных ракурсов.")
+            if len(source_images) > 4:
+                raise HTTPException(status_code=400, detail="Для одного персонажа допускается не более четырёх исходных фотографий.")
             for upload in source_images:
                 if upload and upload.filename:
                     images.append(await _consume_upload(upload))
@@ -1164,6 +1169,214 @@ async def enqueue_gpt_image_job(
     )
     return {"job_id": job_id, "status": "QUEUED", "model": GPT_IMAGE_MODEL}
 
+
+
+DIRECT_QUEUE_TRACKER_MARKER = json.dumps({"mode": "direct_parallel_queue"})
+
+
+def _reserve_direct_queue_series(
+    db: Session,
+    user_id: str,
+    group_id: str,
+    tasks: list[dict],
+) -> GPTImageBatch:
+    """Atomically register up to eight standard Images API jobs for one character."""
+    existing = db.query(GPTImageBatch).filter(GPTImageBatch.group_id == group_id).first()
+    if existing is not None:
+        if existing.user_id != user_id:
+            raise HTTPException(status_code=409, detail="Идентификатор серии уже принадлежит другому пользователю.")
+        return existing
+    if not tasks or len(tasks) > MAX_DIRECT_JOBS_PER_SERIES:
+        raise HTTPException(status_code=400, detail=f"На одного персонажа допускается от 1 до {MAX_DIRECT_JOBS_PER_SERIES} шаблонов за запуск.")
+
+    pricing = get_pricing_config()
+    reserve_each = float(pricing["max_charge"])
+    try:
+        get_or_create_user(db, user_id)
+        user = db.query(User).filter(User.user_id == user_id).with_for_update().first()
+        if user is None:
+            raise HTTPException(status_code=500, detail="Не удалось заблокировать аккаунт для регистрации серии.")
+
+        active_count = (
+            db.query(func.count(GPTImageJob.id))
+            .filter(GPTImageJob.user_id == user_id, GPTImageJob.status.in_(ACTIVE_JOB_STATUSES))
+            .scalar() or 0
+        )
+        if active_count + len(tasks) > MAX_ACTIVE_JOBS_PER_USER:
+            raise HTTPException(
+                status_code=429,
+                detail=f"У вас уже {active_count} активных GPT-заданий; лимит очереди — {MAX_ACTIVE_JOBS_PER_USER}.",
+            )
+
+        reserved_per_job = 0.0
+        if user_id not in UNLIMITED_USER_IDS:
+            already_reserved = (
+                db.query(func.coalesce(func.sum(GPTImageJob.reserved_usd), 0.0))
+                .filter(GPTImageJob.user_id == user_id, GPTImageJob.status.in_(ACTIVE_JOB_STATUSES))
+                .scalar() or 0.0
+            )
+            reserve_total = reserve_each * len(tasks)
+            available = float(user.balance_usd or 0.0) - float(already_reserved)
+            if available + 1e-9 < reserve_total:
+                raise HTTPException(
+                    status_code=402,
+                    detail=(
+                        f"Для регистрации {len(tasks)} заданий нужен внутренний резерв ${reserve_total:.2f}; "
+                        f"доступно ${max(available, 0.0):.2f}. Это резерв приложения, не баланс OpenAI."
+                    ),
+                )
+            reserved_per_job = reserve_each
+
+        job_ids = []
+        now = datetime.utcnow()
+        for task in tasks:
+            job_id = str(task["task_id"])
+            job_ids.append(job_id)
+            payload = {
+                "prompt": task["prompt"],
+                "images": [
+                    {
+                        "name": image["name"],
+                        "mime": image["mime"],
+                        "data": base64.b64encode(image["data"]).decode("ascii"),
+                    }
+                    for image in task["images"]
+                ],
+                "settings": task["settings"],
+                "quality": task["quality"],
+                "complexity": task["complexity"],
+                "direct_group_id": group_id,
+            }
+            db.add(GPTImageJob(
+                job_id=job_id,
+                user_id=user_id,
+                job_kind="template",
+                status="QUEUED",
+                input_data=json.dumps(payload, ensure_ascii=False),
+                output_path=None,
+                output_mime=None,
+                output_info=None,
+                price_usd=0.0,
+                provider_cost_usd=0.0,
+                reserved_usd=reserved_per_job,
+                charged=0,
+                usage_data=None,
+                error=None,
+                created_at=now,
+                updated_at=now,
+            ))
+
+        tracker = GPTImageBatch(
+            group_id=group_id,
+            user_id=user_id,
+            openai_batch_id=None,
+            input_file_id=None,
+            output_file_id=None,
+            error_file_id=None,
+            image_file_ids="[]",
+            job_ids=json.dumps(job_ids),
+            input_data=DIRECT_QUEUE_TRACKER_MARKER,
+            status="DIRECT_QUEUE",
+            error=None,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(tracker)
+        db.commit()
+        db.refresh(tracker)
+        return tracker
+    except IntegrityError:
+        db.rollback()
+        existing = db.query(GPTImageBatch).filter(GPTImageBatch.group_id == group_id).first()
+        if existing is not None and existing.user_id == user_id:
+            return existing
+        raise HTTPException(status_code=409, detail="Серия уже зарегистрирована. Проверьте её статус; повторная отправка запрещена.")
+    except Exception:
+        db.rollback()
+        raise
+
+
+@router.post("/direct-series", status_code=202)
+async def enqueue_direct_gpt_image_series(
+    source_files: list[UploadFile] = File(...),
+    scene_files: list[UploadFile] = File(...),
+    prompts_json: str = Form(...),
+    group_id: str = Form(...),
+    consent: bool = Form(False),
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Queue up to eight standard Images API edits for one character, idempotently."""
+    if not os.getenv("OPENAI_API_KEY"):
+        raise HTTPException(status_code=503, detail="OPENAI_API_KEY не настроен на сервере.")
+    _check_consent(consent)
+    group_id = (group_id or "").strip()
+    if not group_id or len(group_id) > 64 or not all(ch.isalnum() or ch in "-_" for ch in group_id):
+        raise HTTPException(status_code=400, detail="Передан некорректный идентификатор серии.")
+
+    # Idempotency check happens before reading/uploading the multipart files.
+    existing = db.query(GPTImageBatch).filter(GPTImageBatch.group_id == group_id).first()
+    if existing is not None:
+        if existing.user_id != user_id:
+            raise HTTPException(status_code=409, detail="Идентификатор серии уже принадлежит другому пользователю.")
+        return _series_status_payload(db, existing)
+
+    if not source_files or len(source_files) > 2:
+        raise HTTPException(status_code=400, detail="Передайте главное оригинальное фото и, если есть, один лист дополнительных реальных ракурсов.")
+    if not scene_files or len(scene_files) > MAX_DIRECT_JOBS_PER_SERIES:
+        raise HTTPException(status_code=400, detail=f"На одного персонажа допускается от 1 до {MAX_DIRECT_JOBS_PER_SERIES} шаблонов.")
+    if len(prompts_json) > 50_000:
+        raise HTTPException(status_code=413, detail="Слишком большой список параметров заданий.")
+    try:
+        specs = json.loads(prompts_json)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Список промптов передан в неверном JSON-формате.")
+    if not isinstance(specs, list) or len(specs) != len(scene_files):
+        raise HTTPException(status_code=400, detail="Количество промптов должно совпадать с количеством сцен.")
+
+    sources = []
+    total_bytes = 0
+    for upload in source_files:
+        if not upload.filename:
+            raise HTTPException(status_code=400, detail="Не выбран один из референсов личности.")
+        source = await _consume_upload(upload)
+        total_bytes += len(source["data"])
+        sources.append(source)
+    if total_bytes > MAX_DIRECT_SERIES_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Референсы превышают лимит размера серии. OpenAI ещё не вызывался.")
+
+    tasks = []
+    seen_ids = set()
+    for index, (spec, upload) in enumerate(zip(specs, scene_files)):
+        if not isinstance(spec, dict):
+            raise HTTPException(status_code=400, detail=f"Параметры задания {index + 1} имеют неверный формат.")
+        prompt = _check_prompt(spec.get("prompt", ""))
+        prompt += "\n\n" + (FACE_IDENTITY_LOCK_MULTIPLE_SOURCES if len(sources) >= 2 else FACE_IDENTITY_LOCK_PRIMARY_ONLY)
+        try:
+            settings = validate_output_settings(spec.get("settings", {}))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        scene = await _consume_upload(upload)
+        total_bytes += len(scene["data"])
+        if total_bytes > MAX_DIRECT_SERIES_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"Подготовленные референсы и сцены превышают {MAX_DIRECT_SERIES_UPLOAD_BYTES // (1024 * 1024)} МБ. OpenAI не вызывался.")
+        if sum(len(item["data"]) for item in (sources + [scene])) > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail=f"Изображения для шаблона {index + 1} превышают лимит OpenAI 80 МБ.")
+        task_id = str(spec.get("task_id") or uuid.uuid4().hex).strip()
+        if len(task_id) > 64 or not all(ch.isalnum() or ch in "-_" for ch in task_id) or task_id in seen_ids:
+            raise HTTPException(status_code=400, detail=f"Некорректный или повторяющийся ID задания {index + 1}.")
+        seen_ids.add(task_id)
+        tasks.append({
+            "task_id": task_id,
+            "prompt": prompt,
+            "settings": settings,
+            "quality": _quality_for_settings(settings),
+            "complexity": _complexity_for_settings(settings),
+            "images": sources + [scene],
+        })
+
+    tracker = _reserve_direct_queue_series(db, user_id, group_id, tasks)
+    return _series_status_payload(db, tracker)
 
 def _mark_failed(db: Session, row: GPTImageJob, reason: str) -> None:
     current = db.query(GPTImageJob).filter(GPTImageJob.job_id == row.job_id).with_for_update().first()
@@ -1220,8 +1433,8 @@ def _finish_success(
             raise HTTPException(
                 status_code=402,
                 detail=(
-                    f"Генерация выполнена, но доступного остатка недостаточно для оплаты ${price:.4f}. "
-                    "Задание не выдано и внутренний баланс не списан. Пополните баланс и повторите генерацию."
+                    f"Генерация уже выполнена и сохранена, но доступного внутреннего остатка недостаточно для оплаты ${price:.4f}. "
+                    "Повторно генерировать нельзя: добавьте средства для завершения оплаты уже готового результата."
                 ),
             )
         user.balance_usd = float(user.balance_usd or 0.0) - price
@@ -1573,191 +1786,313 @@ def _submit_next_preparing_batch_sync() -> bool:
         return True
 
 
-async def _process_one_job() -> bool:
-    async with _WORKER_LOCK:
-        db = SessionLocal()
+def _finalize_saved_job_sync(job_id: str) -> bool:
+    """Finish billing/export for an already generated image; never calls OpenAI."""
+    db = SessionLocal()
+    raw_path = None
+    final_path = None
+    try:
+        row = db.query(GPTImageJob).filter(GPTImageJob.job_id == job_id).with_for_update().first()
+        if row is None or row.status != "FINALIZING":
+            return False
+        raw_path = row.output_path
+        if not raw_path or not os.path.isfile(raw_path):
+            row.error = "Изображение уже создано, но локальный файл результата недоступен. Повторная генерация запрещена; проверьте постоянное хранилище Railway."
+            row.updated_at = datetime.utcnow()
+            db.commit()
+            return False
         try:
-            row = (
-                db.query(GPTImageJob)
-                .filter(GPTImageJob.status == "QUEUED", GPTImageJob.job_kind.notin_(("template", "collage")))
-                .order_by(GPTImageJob.created_at.asc(), GPTImageJob.id.asc())
-                .with_for_update(skip_locked=True)
-                .first()
-            )
-            if row is None:
-                return False
+            billing = json.loads(row.usage_data or "{}")
+            payload = json.loads(row.input_data or "{}")
+        except (TypeError, ValueError):
+            raise RuntimeError("Не удалось восстановить usage и параметры уже созданного изображения.")
+        if not all(key in billing for key in ("provider_cost_usd", "price_usd", "image_input_tokens", "text_input_tokens", "image_output_tokens")):
+            raise RuntimeError("В сохранённой записи отсутствует полный usage; платный запрос не повторяется.")
 
-            job_id = row.job_id
-            user_id = row.user_id
+        with open(raw_path, "rb") as handle:
+            image_bytes = handle.read()
+        settings = payload.get("settings")
+        output_path = raw_path
+        output_mime = row.output_mime or "image/png"
+        output_info = None
+        if settings:
             try:
-                payload = json.loads(row.input_data or "{}")
-                prompt = payload["prompt"]
-                image_inputs = [
-                    {
-                        "name": item["name"],
-                        "mime": item["mime"],
-                        "data": base64.b64decode(item["data"], validate=True),
-                    }
-                    for item in payload["images"]
-                ]
-                settings = payload.get("settings")
-                quality = payload.get("quality", GPT_IMAGE_QUALITY)
-                complexity = payload.get("complexity", GPT_IMAGE_COMPLEXITY)
-                if not image_inputs:
-                    raise ValueError("В задании нет исходных изображений.")
-                row.status = "IN_PROGRESS"
-                row.started_at = datetime.utcnow()
+                processed_bytes, processed_mime, extension, processed_info = apply_output_settings(image_bytes, settings)
+                final_path = os.path.join(OUTPUT_DIR, f"gpt_create_{job_id}.{extension}")
+                temp_path = final_path + ".tmp"
+                with open(temp_path, "wb") as handle:
+                    handle.write(processed_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temp_path, final_path)
+                output_path = final_path
+                output_mime = processed_mime
+                output_info = processed_info
+            except Exception as export_exc:
+                print(f"Output export failed for {job_id}; preserving provider image: {type(export_exc).__name__}: {export_exc}")
+
+        _finish_success(db, job_id, row.user_id, output_path, output_mime, billing, output_info=output_info)
+        if output_path != raw_path and raw_path and os.path.exists(raw_path):
+            try:
+                os.remove(raw_path)
+            except OSError:
+                pass
+        return True
+    except Exception as exc:
+        db.rollback()
+        try:
+            row = db.query(GPTImageJob).filter(GPTImageJob.job_id == job_id).first()
+            if row and row.status == "FINALIZING":
+                row.error = f"Результат OpenAI сохранён; завершаем локальное сохранение/учёт без повторной генерации: {type(exc).__name__}."
                 row.updated_at = datetime.utcnow()
                 db.commit()
-            except Exception as exc:
-                db.rollback()
-                failed = db.query(GPTImageJob).filter(GPTImageJob.job_id == job_id).first()
-                if failed:
-                    _mark_failed(db, failed, f"Не удалось прочитать данные задания: {exc}")
-                return True
+        except Exception:
+            db.rollback()
+        print(f"GPT Image local finalization pending for {job_id}: {type(exc).__name__}: {exc}")
+        return False
+    finally:
+        db.close()
 
-            try:
-                # Template requests keep all real source views first and the scene last.
-                # Derive output dimensions from the scene, not from the face references.
-                quality = "max" if row.job_kind == "collage" else _quality_for_settings(settings)
-                complexity = _complexity_for_settings(settings)
-                output_size = (
-                    "3520x2352"
-                    if row.job_kind == "collage"
-                    else _output_size_for_settings(image_inputs[-1]["data"], settings)
-                )
-                result = await asyncio.to_thread(
-                    call_openai,
-                    prompt,
-                    image_inputs=image_inputs,
-                    quality=quality,
-                    complexity=complexity,
-                    size=output_size,
-                    safety_identifier=hashlib.sha256(str(user_id).encode("utf-8")).hexdigest(),
-                )
-                billing = calculate_user_price(result["usage"], get_pricing_config())
-                image_bytes = base64.b64decode(result["image_base64"], validate=True)
-                mime = result.get("mime") or "image/png"
-                output_info = None
-                if settings:
-                    image_bytes, mime, extension, output_info = await asyncio.to_thread(
-                        apply_output_settings, image_bytes, settings
-                    )
-                else:
-                    extension = "png"
 
-                file_path = os.path.join(OUTPUT_DIR, f"gpt_create_{job_id}.{extension}")
-                with open(file_path, "wb") as handle:
-                    handle.write(image_bytes)
+def _finalize_pending_jobs_sync(limit: int = 20) -> int:
+    db = SessionLocal()
+    try:
+        ids = [row.job_id for row in db.query(GPTImageJob.job_id)
+            .filter(GPTImageJob.status == "FINALIZING")
+            .order_by(GPTImageJob.updated_at.asc())
+            .limit(limit).all()]
+    finally:
+        db.close()
+    done = 0
+    for job_id in ids:
+        if _finalize_saved_job_sync(job_id):
+            done += 1
+    return done
 
-                try:
-                    finished = _finish_success(
-                        db, job_id, user_id, file_path, mime, billing, output_info=output_info
-                    )
-                except Exception:
-                    if os.path.exists(file_path):
-                        os.remove(file_path)
-                    raise
 
+async def _process_one_job() -> bool:
+    db = SessionLocal()
+    provider_call_started = False
+    try:
+        row = (
+            db.query(GPTImageJob)
+            .filter(GPTImageJob.status == "QUEUED")
+            .order_by(GPTImageJob.created_at.asc(), GPTImageJob.id.asc())
+            .with_for_update(skip_locked=True)
+            .first()
+        )
+        if row is None:
+            return False
+
+        job_id = row.job_id
+        user_id = row.user_id
+        try:
+            payload = json.loads(row.input_data or "{}")
+            prompt = payload["prompt"]
+            image_inputs = [
+                {
+                    "name": item["name"],
+                    "mime": item["mime"],
+                    "data": base64.b64decode(item["data"], validate=True),
+                }
+                for item in payload["images"]
+            ]
+            settings = payload.get("settings")
+            quality = payload.get("quality", GPT_IMAGE_QUALITY)
+            complexity = payload.get("complexity", GPT_IMAGE_COMPLEXITY)
+            if not image_inputs:
+                raise ValueError("В задании нет исходных изображений.")
+            row.status = "IN_PROGRESS"
+            row.started_at = datetime.utcnow()
+            row.updated_at = datetime.utcnow()
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            failed = db.query(GPTImageJob).filter(GPTImageJob.job_id == job_id).first()
+            if failed:
+                _mark_failed(db, failed, f"Не удалось прочитать данные задания: {exc}")
+            return True
+
+        try:
+            # Template requests keep all real source views first and the scene last.
+            # Derive output dimensions from the scene, not from the face references.
+            quality = "max" if row.job_kind == "collage" else _quality_for_settings(settings)
+            complexity = _complexity_for_settings(settings)
+            output_size = (
+                "3520x2352"
+                if row.job_kind == "collage"
+                else _output_size_for_settings(image_inputs[-1]["data"], settings)
+            )
+            provider_call_started = True
+            result = await asyncio.to_thread(
+                call_openai,
+                prompt,
+                image_inputs=image_inputs,
+                quality=quality,
+                complexity=complexity,
+                size=output_size,
+                safety_identifier=hashlib.sha256(str(user_id).encode("utf-8")).hexdigest(),
+            )
+            billing = calculate_user_price(result["usage"], get_pricing_config())
+            image_bytes = base64.b64decode(result["image_base64"], validate=True)
+            mime = result.get("mime") or "image/png"
+            # Persist the paid provider output and usage BEFORE export/billing.
+            # If any later local step fails, the worker can resume FINALIZING
+            # without calling OpenAI or paying for a second generation.
+            raw_path = os.path.join(OUTPUT_DIR, f"gpt_create_{job_id}.provider.png")
+            raw_tmp = raw_path + ".tmp"
+            with open(raw_tmp, "wb") as handle:
+                handle.write(image_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(raw_tmp, raw_path)
+            current = db.query(GPTImageJob).filter(GPTImageJob.job_id == job_id).with_for_update().first()
+            if current is None:
+                raise RuntimeError("Задание исчезло после получения результата OpenAI.")
+            current.output_path = raw_path
+            current.output_mime = mime
+            current.usage_data = json.dumps(billing, ensure_ascii=False)
+            current.provider_cost_usd = float(billing["provider_cost_usd"])
+            current.price_usd = float(billing["price_usd"])
+            current.status = "FINALIZING"
+            current.error = "Изображение получено от OpenAI; завершаем экспорт и учёт. Повторная генерация запрещена."
+            current.updated_at = datetime.utcnow()
+            db.commit()
+
+            await asyncio.to_thread(_finalize_saved_job_sync, job_id)
+            finished = db.query(GPTImageJob).filter(GPTImageJob.job_id == job_id).first()
+            if finished and finished.status == "COMPLETED":
                 print(
                     f"gpt-image queue completed: job={job_id} kind={finished.job_kind} "
                     f"model={GPT_IMAGE_MODEL} quality={quality} complexity={complexity} size={output_size} "
                     f"provider_cost=${billing['provider_cost_usd']:.6f} price=${billing['price_usd']:.4f}"
                 )
-            except HTTPException as exc:
-                db.rollback()
-                failed = db.query(GPTImageJob).filter(GPTImageJob.job_id == job_id).first()
-                if failed:
-                    _mark_failed(db, failed, exc.detail or "OpenAI processing failed")
-            except Exception as exc:
-                db.rollback()
-                print(f"GPT Image queue job {job_id} failed: {type(exc).__name__}: {exc}")
-                failed = db.query(GPTImageJob).filter(GPTImageJob.job_id == job_id).first()
-                if failed:
-                    _mark_failed(db, failed, f"Ошибка GPT Image: {type(exc).__name__}: {exc}")
-            return True
-        finally:
-            db.close()
-
+        except HTTPException as exc:
+            db.rollback()
+            failed = db.query(GPTImageJob).filter(GPTImageJob.job_id == job_id).first()
+            if failed and failed.status == "FINALIZING":
+                failed.error = f"Результат OpenAI уже сохранён; требуется повторное локальное завершение: {exc.detail or exc.status_code}. Новая генерация не выполняется."
+                failed.updated_at = datetime.utcnow()
+                db.commit()
+            elif failed and provider_call_started and exc.status_code in {502, 504}:
+                # A timeout/transport/server error does not prove that the
+                # provider did not finish and bill the edit. Keep the stable
+                # job blocked; never automatically issue another paid request.
+                failed.status = "API_SUBMISSION_UNKNOWN"
+                failed.error = "Ответ Images API не подтверждён после начала запроса. Автоповтор запрещён: проверьте OpenAI Usage и логи перед любым ручным действием."
+                failed.updated_at = datetime.utcnow()
+                db.commit()
+            elif failed:
+                _mark_failed(db, failed, exc.detail or "OpenAI processing failed")
+        except Exception as exc:
+            db.rollback()
+            print(f"GPT Image queue job {job_id} failed: {type(exc).__name__}: {exc}")
+            failed = db.query(GPTImageJob).filter(GPTImageJob.job_id == job_id).first()
+            if failed and failed.status == "FINALIZING":
+                failed.error = f"Результат OpenAI уже сохранён; локальное завершение будет повторено без новой генерации ({type(exc).__name__})."
+                failed.updated_at = datetime.utcnow()
+                db.commit()
+            elif failed and provider_call_started:
+                failed.status = "API_SUBMISSION_UNKNOWN"
+                failed.error = "После начала запроса Images API возникла непредвиденная ошибка. Автоповтор запрещён; сначала проверьте OpenAI Usage."
+                failed.updated_at = datetime.utcnow()
+                db.commit()
+            elif failed:
+                _mark_failed(db, failed, f"Ошибка подготовки GPT Image: {type(exc).__name__}: {exc}")
+        return True
+    finally:
+        db.close()
 
 async def _worker_loop():
+    """Continuous pool: a finished slot is refilled immediately.
+
+    The previous asyncio.gather() design waited for the slowest job of every
+    wave of N before starting the next one, which wastes throughput when job
+    durations differ. Each running task claims its own row with SKIP LOCKED.
+    """
     global _LAST_BATCH_POLL
+    running: set = set()
+    last_maintenance = 0.0
     while True:
         try:
             now = time.monotonic()
-            if now - _LAST_BATCH_POLL >= OPENAI_BATCH_POLL_SECONDS:
-                _LAST_BATCH_POLL = now
-                await asyncio.to_thread(_poll_openai_batches_sync)
-            submitted_batch = False
-            if OPENAI_BATCH_ENABLED:
-                submitted_batch = await asyncio.to_thread(_submit_next_preparing_batch_sync)
-            processed = submitted_batch or await _process_one_job()
-            if not processed:
+            if now - last_maintenance >= 5.0:
+                last_maintenance = now
+                if now - _LAST_BATCH_POLL >= OPENAI_BATCH_POLL_SECONDS:
+                    _LAST_BATCH_POLL = now
+                    await asyncio.to_thread(_poll_openai_batches_sync)
+                if OPENAI_BATCH_ENABLED:
+                    await asyncio.to_thread(_submit_next_preparing_batch_sync)
+                await asyncio.to_thread(_finalize_pending_jobs_sync)
+
+            # Top up free slots. A slot that finds no QUEUED row returns False.
+            claimed_none = False
+            while len(running) < GPT_IMAGE_WORKER_CONCURRENCY and not claimed_none:
+                has_queued = await asyncio.to_thread(_has_queued_job_sync)
+                if not has_queued:
+                    claimed_none = True
+                    break
+                running.add(asyncio.create_task(_process_one_job()))
+                await asyncio.sleep(0.05)  # let the task claim its row first
+
+            if running:
+                done, running = await asyncio.wait(
+                    running, timeout=WORKER_POLL_SECONDS, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    exc = task.exception() if not task.cancelled() else None
+                    if exc is not None:
+                        print(f"GPT Image job task error: {type(exc).__name__}: {exc}")
+            else:
                 await asyncio.sleep(WORKER_POLL_SECONDS)
         except asyncio.CancelledError:
+            for task in running:
+                task.cancel()
             raise
         except Exception as exc:
             print(f"GPT Image worker loop error: {type(exc).__name__}: {exc}")
             await asyncio.sleep(2.0)
 
 
+def _has_queued_job_sync() -> bool:
+    db = SessionLocal()
+    try:
+        return db.query(GPTImageJob.id).filter(GPTImageJob.status == "QUEUED").first() is not None
+    finally:
+        db.close()
+
+
 async def start_gpt_image_worker():
     global _WORKER_TASK
     if _WORKER_TASK is not None and not _WORKER_TASK.done():
         return
+    asyncio.get_running_loop().set_default_executor(
+        ThreadPoolExecutor(max_workers=GPT_IMAGE_WORKER_CONCURRENCY + 8, thread_name_prefix="gpt-image")
+    )
     db = SessionLocal()
     try:
+        # QUEUED template jobs are now the primary production workflow. Never
+        # fail them at startup: the persistent worker resumes queued work safely.
         stale_before = datetime.utcnow() - timedelta(minutes=STALE_JOB_MINUTES)
-        # Legacy standard-pricing template jobs from older frontend retries must
-        # never be picked up by the new Batch-only worker. A QUEUED row has not
-        # reached OpenAI and can be safely stopped immediately. An old IN_PROGRESS
-        # row is only failed after the stale window; it is never auto-retried.
-        legacy_standard_templates = (
-            db.query(GPTImageJob)
-            .filter(
-                GPTImageJob.job_kind.in_(("template", "collage")),
-                GPTImageJob.status == "QUEUED",
-            )
-            .all()
-        )
-        for row in legacy_standard_templates:
-            _mark_failed(
-                db,
-                row,
-                "Остановлено защитой расходов: старая стандартная очередь шаблонов отключена. Новая платная генерация не запускалась; при необходимости создайте новую серию вручную через Batch-only интерфейс.",
-            )
-
-        stale_legacy_standard_templates = (
-            db.query(GPTImageJob)
-            .filter(
-                GPTImageJob.job_kind.in_(("template", "collage")),
-                GPTImageJob.status == "IN_PROGRESS",
-                GPTImageJob.updated_at < stale_before,
-            )
-            .all()
-        )
-        for row in stale_legacy_standard_templates:
-            _mark_failed(
-                db,
-                row,
-                "Старая стандартная генерация зависла после предыдущего деплоя. Автоматический повтор запрещён; проверьте OpenAI Usage и создавайте новое задание только вручную через Batch API.",
-            )
 
         stale_rows = (
             db.query(GPTImageJob)
             .filter(
                 GPTImageJob.status == "IN_PROGRESS",
                 GPTImageJob.updated_at < stale_before,
-                GPTImageJob.job_kind != "template",
             )
             .all()
         )
         for row in stale_rows:
-            _mark_failed(
-                db,
-                row,
-                "Backend был перезапущен до завершения подготовки задания. Автоповтор отключён, чтобы не создавать повторную платную генерацию. Проверьте статус и отправьте задание повторно вручную.",
+            # A worker may have died after sending the Images API request.
+            # Preserve the payload/reserve and block retries: IN_PROGRESS alone
+            # cannot prove that the provider did not generate or bill the image.
+            row.status = "API_SUBMISSION_UNKNOWN"
+            row.error = (
+                "Backend перезапустился во время запроса Images API. Результат и списание не подтверждены; "
+                "автоматический повтор запрещён. Проверьте OpenAI Usage и логи перед ручным решением."
             )
+            row.updated_at = datetime.utcnow()
         stale_uploads = (
             db.query(GPTImageBatch)
             .filter(
@@ -1807,7 +2142,7 @@ async def start_contact_sheet_upload(
     _check_consent(bool(payload.get("consent")))
     files = payload.get("files")
     if not isinstance(files, list) or not 1 <= len(files) <= CONTACT_SHEET_MAX_FILES:
-        raise HTTPException(status_code=400, detail="Выберите от 1 до 5 исходных фотографий.")
+        raise HTTPException(status_code=400, detail="Выберите от 1 до 4 исходных фотографий.")
 
     manifest = []
     total_bytes = 0
@@ -2069,8 +2404,8 @@ async def create_free_contact_sheet(
 ):
     """Build a free reference sheet from original photos; this does not call GPT."""
     _check_consent(consent)
-    if not source_images or len(source_images) > 5:
-        raise HTTPException(status_code=400, detail="Для контактного листа выберите от 1 до 5 фотографий.")
+    if not source_images or len(source_images) > 4:
+        raise HTTPException(status_code=400, detail="Для контактного листа выберите от 1 до 4 фотографий.")
     prepared = []
     total_bytes = 0
     for upload in source_images:
@@ -2117,9 +2452,9 @@ async def enqueue_gpt_image_series(
         raise HTTPException(status_code=503, detail="OPENAI_API_KEY не настроен на сервере.")
     _check_consent(consent)
     if not OPENAI_BATCH_ENABLED:
-        raise HTTPException(status_code=503, detail="OpenAI Batch API отключён на сервере. Обычная очередь для серии запрещена во избежание неожиданных расходов.")
+        raise HTTPException(status_code=503, detail="Legacy Batch API отключён на сервере. Новые тиражи используют /direct-series.")
     if not economy_mode:
-        raise HTTPException(status_code=400, detail="Обычная платная очередь отключена. Разрешён только OpenAI Batch API со скидкой.")
+        raise HTTPException(status_code=400, detail="Этот legacy endpoint предназначен только для Batch API. Новые тиражи используют /direct-series.")
 
     group_id = (group_id or "").strip()
     if not group_id or len(group_id) > 64 or not all(ch.isalnum() or ch in "-_" for ch in group_id):
@@ -2220,20 +2555,58 @@ def _series_status_payload(db: Session, batch_row: GPTImageBatch) -> dict:
     job_ids = json.loads(batch_row.job_ids or "[]")
     rows = db.query(GPTImageJob).filter(GPTImageJob.job_id.in_(job_ids)).all() if job_ids else []
     by_id = {row.job_id: row for row in rows}
+    try:
+        tracker_mode = json.loads(batch_row.input_data or "{}").get("mode")
+    except (TypeError, ValueError, AttributeError):
+        tracker_mode = None
+    direct_mode = tracker_mode == "direct_parallel_queue"
     jobs = []
     for job_id in job_ids:
         row = by_id.get(job_id)
         if row is None:
             jobs.append({"task_id": job_id, "job_id": job_id, "status": "FAILED", "error": "Задание не найдено в базе данных."})
             continue
+        try:
+            output_info = json.loads(row.output_info) if row.output_info else None
+        except (TypeError, ValueError):
+            output_info = None
         jobs.append({
             "task_id": job_id,
             "job_id": job_id,
             "status": row.status,
             "error": row.error,
-            "price_usd": round(float(row.price_usd or 0.0), 4) if row.status == "COMPLETED" else None,
-            "provider_cost_usd": round(float(row.provider_cost_usd or 0.0), 6) if row.status == "COMPLETED" else None,
+            "output_info": output_info,
+            "price_usd": round(float(row.price_usd or 0.0), 4) if row.usage_data else None,
+            "provider_cost_usd": round(float(row.provider_cost_usd or 0.0), 6) if row.usage_data else None,
         })
+    if direct_mode:
+        statuses = [row.status for row in rows]
+        if statuses and all(status == "COMPLETED" for status in statuses):
+            derived_status = "COMPLETED"
+        elif statuses and all(status in {"COMPLETED", "FAILED", "CANCELLED"} for status in statuses):
+            derived_status = "PARTIAL" if "COMPLETED" in statuses else "FAILED"
+        elif any(status in {"IN_PROGRESS", "FINALIZING", "API_SUBMISSION_UNKNOWN"} for status in statuses):
+            derived_status = "IN_PROGRESS"
+        else:
+            derived_status = "QUEUED"
+        if batch_row.status != derived_status:
+            batch_row.status = derived_status
+            batch_row.updated_at = datetime.utcnow()
+            db.commit()
+
+        return {
+            "mode": "direct_parallel_queue",
+            "group_id": batch_row.group_id,
+            "batch_status": derived_status,
+            "batch_id": None,
+            "discount_percent": 0,
+            "standard_fallback": False,
+            "submission_policy": "standard_images_api_parallel_no_automatic_retry",
+            "model": GPT_IMAGE_MODEL,
+            "jobs": jobs,
+            "message": "Задания зарегистрированы в постоянной очереди GPT Image и обрабатываются параллельно. Автоматические платные повторы отключены.",
+        }
+
     return {
         "mode": "openai_batch_async",
         "group_id": batch_row.group_id,
@@ -2293,8 +2666,8 @@ async def gpt_image_job_status(
         "error": row.error,
         "detail": row.error,
         "output_info": output_info,
-        "price_usd": round(float(row.price_usd or 0.0), 4) if row.status == "COMPLETED" else None,
-        "provider_cost_usd": round(float(row.provider_cost_usd or 0.0), 6) if row.status == "COMPLETED" else None,
+        "price_usd": round(float(row.price_usd or 0.0), 4) if row.usage_data else None,
+        "provider_cost_usd": round(float(row.provider_cost_usd or 0.0), 6) if row.usage_data else None,
         "model": GPT_IMAGE_MODEL,
         "quality": GPT_IMAGE_QUALITY,
         "complexity": GPT_IMAGE_COMPLEXITY,
