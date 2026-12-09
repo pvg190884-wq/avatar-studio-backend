@@ -130,6 +130,27 @@ class GPTImageJob(Base):
     completed_at = Column(DateTime, nullable=True)
 
 
+class GPTImageBatch(Base):
+    """Tracker for one OpenAI Batch API submission containing several image edits."""
+    __tablename__ = "gpt_image_batches"
+
+    id = Column(Integer, primary_key=True, index=True)
+    group_id = Column(String(64), unique=True, index=True, nullable=False)
+    user_id = Column(String, index=True, nullable=False)
+    openai_batch_id = Column(String(128), nullable=True, index=True)
+    input_file_id = Column(String(128), nullable=True)
+    output_file_id = Column(String(128), nullable=True)
+    error_file_id = Column(String(128), nullable=True)
+    image_file_ids = Column(Text, nullable=True)
+    job_ids = Column(Text, nullable=False)
+    input_data = Column(Text, nullable=True)
+    status = Column(String(32), index=True, nullable=False, default="PREPARING")
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    completed_at = Column(DateTime, nullable=True)
+
+
 def init_db():
     """Создаёт отсутствующие таблицы. Существующие таблицы не пересоздаются."""
     Base.metadata.create_all(bind=engine)
