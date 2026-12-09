@@ -14,18 +14,23 @@ import io
 import mimetypes
 import os
 import time
+import tempfile
 import uuid
 from datetime import datetime, timedelta
 
 import requests
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from auth_utils import get_current_user_id
-from database import Charge, GPTImageBatch, GPTImageJob, SessionLocal, User, get_db
+from database import (
+    Charge, GPTContactSheetChunk, GPTContactSheetUpload, GPTImageBatch, GPTImageJob,
+    SessionLocal, User, get_db,
+)
 from routers.billing import get_or_create_user
 from routers.create_studio import _check_consent, _check_prompt
 from routers.create_studio_gpt import (
@@ -62,6 +67,22 @@ _LAST_BATCH_POLL = 0.0
 STALE_JOB_MINUTES = int(os.getenv("GPT_IMAGE_STALE_JOB_MINUTES", "20"))
 _WORKER_LOCK = asyncio.Lock()
 _WORKER_TASK = None
+
+# Chunked contact-sheet upload: keep each HTTP request comfortably below
+# Railway's five-minute request-body timeout. RAW originals are kept intact
+# in PostgreSQL chunks until the free contact sheet has been assembled.
+CONTACT_SHEET_CHUNK_BYTES = int(os.getenv("GPT_CONTACT_SHEET_CHUNK_BYTES", str(4 * 1024 * 1024)))
+CONTACT_SHEET_CHUNK_BYTES = min(max(CONTACT_SHEET_CHUNK_BYTES, 1 * 1024 * 1024), 8 * 1024 * 1024)
+CONTACT_SHEET_MAX_TOTAL_BYTES = 150 * 1024 * 1024
+CONTACT_SHEET_MAX_FILES = 5
+CONTACT_SHEET_UPLOAD_TTL_HOURS = 48
+CONTACT_SHEET_RAW_EXTENSIONS = {
+    ".arw", ".cr2", ".cr3", ".nef", ".raf", ".orf", ".rw2", ".dng",
+    ".pef", ".srw", ".3fr", ".ari", ".bay", ".cap", ".eip", ".erf",
+    ".fff", ".gpr", ".iiq", ".k25", ".kdc", ".mdc", ".mef", ".mos",
+    ".mrw", ".nrw", ".obm", ".ori", ".rwl", ".x3f",
+}
+CONTACT_SHEET_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
 
 class OpenAIBatchRejected(Exception):
@@ -276,6 +297,193 @@ def _build_contact_sheet(images: list[dict]) -> bytes:
     canvas.save(output, format="JPEG", quality=92, optimize=True, progressive=True, subsampling=0)
     return output.getvalue()
 
+
+
+def _contact_sheet_thumbnail(data: bytes, filename: str) -> bytes:
+    """Develop one source at reduced RAW resolution and return a small JPEG preview.
+
+    This is only for the free contact sheet. Original files are not resized or
+    modified in the browser and are uploaded separately for later GPT edits.
+    """
+    from PIL import Image, ImageOps
+
+    name = os.path.basename(filename or "source.jpg")
+    extension = os.path.splitext(name)[1].lower()
+    if not data:
+        raise ValueError(f"Файл {name} пуст.")
+
+    if extension in CONTACT_SHEET_RAW_EXTENSIONS:
+        import rawpy
+
+        raw = None
+        raw_path = None
+        try:
+            # Use a temporary file instead of RawPy.open_buffer(BytesIO(...)):
+            # RawPy.open_buffer copies the entire file-like object into memory.
+            with tempfile.NamedTemporaryFile(prefix="contact-sheet-", suffix=extension, delete=False) as handle:
+                handle.write(data)
+                handle.flush()
+                raw_path = handle.name
+            raw = rawpy.RawPy()
+            raw.open_file(raw_path)
+            rgb = raw.postprocess(
+                use_camera_wb=True,
+                no_auto_bright=True,
+                output_bps=8,
+                half_size=True,
+            )
+            image = Image.fromarray(rgb)
+            del rgb
+        finally:
+            if raw is not None:
+                try:
+                    raw.close()
+                except Exception:
+                    pass
+            if raw_path:
+                try:
+                    os.remove(raw_path)
+                except OSError:
+                    pass
+    elif extension in CONTACT_SHEET_IMAGE_EXTENSIONS:
+        signature_ok = (
+            (extension in {".jpg", ".jpeg"} and data.startswith(b"\xff\xd8\xff"))
+            or (extension == ".png" and data.startswith(b"\x89PNG\r\n\x1a\n"))
+            or (extension == ".webp" and len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+        )
+        if not signature_ok:
+            raise ValueError(f"Содержимое файла {name} не соответствует расширению.")
+        with Image.open(io.BytesIO(data)) as opened:
+            # JPEG draft can reduce decode memory before the full pixel array is loaded.
+            if extension in {".jpg", ".jpeg"}:
+                try:
+                    opened.draft("RGB", (2160, 2160))
+                except Exception:
+                    pass
+            image = ImageOps.exif_transpose(opened).convert("RGB")
+    else:
+        raise ValueError(f"Формат {extension or 'без расширения'} не поддерживается.")
+
+    try:
+        image = image.convert("RGB")
+        resampling = getattr(Image, "Resampling", Image).LANCZOS
+        image.thumbnail((1080, 1080), resampling)
+        output = io.BytesIO()
+        image.save(output, format="JPEG", quality=88, optimize=True, progressive=True)
+        return output.getvalue()
+    finally:
+        try:
+            image.close()
+        except Exception:
+            pass
+
+
+def _cleanup_expired_contact_sheet_uploads(db: Session) -> None:
+    cutoff = datetime.utcnow() - timedelta(hours=CONTACT_SHEET_UPLOAD_TTL_HOURS)
+    expired_ids = [
+        row[0]
+        for row in db.query(GPTContactSheetUpload.upload_id)
+        .filter(GPTContactSheetUpload.created_at < cutoff)
+        .all()
+    ]
+    if not expired_ids:
+        return
+    db.query(GPTContactSheetChunk).filter(
+        GPTContactSheetChunk.upload_id.in_(expired_ids)
+    ).delete(synchronize_session=False)
+    db.query(GPTContactSheetUpload).filter(
+        GPTContactSheetUpload.upload_id.in_(expired_ids)
+    ).delete(synchronize_session=False)
+    db.commit()
+
+
+def _process_contact_sheet_upload_background(upload_id: str) -> None:
+    """Process a completed chunk upload after returning HTTP 202 to the browser."""
+    db = SessionLocal()
+    try:
+        session = db.query(GPTContactSheetUpload).filter(
+            GPTContactSheetUpload.upload_id == upload_id
+        ).first()
+        if session is None or session.status != "PROCESSING":
+            return
+
+        manifest = json.loads(session.files_json or "[]")
+        previews: list[dict] = []
+        for file_index, file_spec in enumerate(manifest):
+            rows = (
+                db.query(GPTContactSheetChunk.data)
+                .filter(
+                    GPTContactSheetChunk.upload_id == upload_id,
+                    GPTContactSheetChunk.file_index == file_index,
+                )
+                .order_by(GPTContactSheetChunk.chunk_index.asc())
+                .all()
+            )
+            expected_chunks = int(file_spec["chunk_count"])
+            if len(rows) != expected_chunks:
+                raise ValueError(f"Не все части файла {file_spec['name']} получены.")
+
+            file_data = b"".join(bytes(row[0]) for row in rows)
+            del rows
+            if len(file_data) != int(file_spec["size"]):
+                raise ValueError(f"Размер файла {file_spec['name']} не совпадает с заявленным.")
+
+            thumbnail = _contact_sheet_thumbnail(file_data, file_spec["name"])
+            del file_data
+            previews.append({
+                "data": thumbnail,
+                "mime": "image/jpeg",
+                "name": f"preview-{file_index + 1}.jpg",
+            })
+            del thumbnail
+
+            # Remove the uploaded original chunks as soon as its preview is made.
+            db.query(GPTContactSheetChunk).filter(
+                GPTContactSheetChunk.upload_id == upload_id,
+                GPTContactSheetChunk.file_index == file_index,
+            ).delete(synchronize_session=False)
+            session.progress = file_index + 1
+            session.updated_at = datetime.utcnow()
+            db.commit()
+
+        sheet = _build_contact_sheet(previews)
+        session = db.query(GPTContactSheetUpload).filter(
+            GPTContactSheetUpload.upload_id == upload_id
+        ).first()
+        if session is None:
+            return
+        session.result_data = sheet
+        session.result_mime = "image/jpeg"
+        session.status = "COMPLETED"
+        session.progress = len(manifest)
+        session.error = None
+        session.updated_at = datetime.utcnow()
+        db.query(GPTContactSheetChunk).filter(
+            GPTContactSheetChunk.upload_id == upload_id
+        ).delete(synchronize_session=False)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        print(
+            f"Chunked contact sheet failed ({upload_id}): "
+            f"{type(exc).__name__}: {exc}"
+        )
+        session = db.query(GPTContactSheetUpload).filter(
+            GPTContactSheetUpload.upload_id == upload_id
+        ).first()
+        if session is not None:
+            session.status = "FAILED"
+            session.error = (
+                "Не удалось проявить один из исходников или собрать контактный лист. "
+                "Проверьте RAW-файл и повторите сборку."
+            )
+            session.updated_at = datetime.utcnow()
+        db.query(GPTContactSheetChunk).filter(
+            GPTContactSheetChunk.upload_id == upload_id
+        ).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
 
 def _reserve_series_jobs(
     db: Session,
@@ -1082,6 +1290,263 @@ async def stop_gpt_image_worker():
         pass
     _WORKER_TASK = None
 
+
+@router.post("/contact-sheet/uploads/start")
+async def start_contact_sheet_upload(
+    payload: dict = Body(...),
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Create a DB-backed resumable upload session for 1-5 original photos."""
+    _check_consent(bool(payload.get("consent")))
+    files = payload.get("files")
+    if not isinstance(files, list) or not 1 <= len(files) <= CONTACT_SHEET_MAX_FILES:
+        raise HTTPException(status_code=400, detail="Выберите от 1 до 5 исходных фотографий.")
+
+    manifest = []
+    total_bytes = 0
+    for item in files:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail="Некорректное описание исходного файла.")
+        filename = os.path.basename(str(item.get("name") or "source"))
+        extension = os.path.splitext(filename)[1].lower()
+        try:
+            size = int(item.get("size"))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"Не указан размер файла {filename}.")
+        if size <= 0:
+            raise HTTPException(status_code=400, detail=f"Файл {filename} пуст.")
+        if size >= MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"Файл {filename} должен быть меньше 50 МБ.")
+        if extension not in CONTACT_SHEET_IMAGE_EXTENSIONS | CONTACT_SHEET_RAW_EXTENSIONS:
+            raise HTTPException(status_code=400, detail=f"Формат файла {filename} не поддерживается.")
+        total_bytes += size
+        if total_bytes > CONTACT_SHEET_MAX_TOTAL_BYTES:
+            raise HTTPException(status_code=413, detail="Общий размер исходников превышает 150 МБ.")
+        manifest.append({
+            "name": filename,
+            "size": size,
+            "chunk_count": (size + CONTACT_SHEET_CHUNK_BYTES - 1) // CONTACT_SHEET_CHUNK_BYTES,
+        })
+
+    _cleanup_expired_contact_sheet_uploads(db)
+    active = db.query(func.count(GPTContactSheetUpload.id)).filter(
+        GPTContactSheetUpload.user_id == user_id,
+        GPTContactSheetUpload.status.in_(("UPLOADING", "PROCESSING")),
+    ).scalar() or 0
+    if active >= 3:
+        raise HTTPException(status_code=429, detail="У вас уже есть три незавершённые загрузки контактных листов.")
+    global_active = db.query(func.count(GPTContactSheetUpload.id)).filter(
+        GPTContactSheetUpload.status.in_(("UPLOADING", "PROCESSING")),
+    ).scalar() or 0
+    if global_active >= 12:
+        raise HTTPException(status_code=429, detail="Сейчас сервер обрабатывает много RAW-загрузок. Повторите попытку немного позже.")
+
+    upload_id = uuid.uuid4().hex
+    row = GPTContactSheetUpload(
+        upload_id=upload_id,
+        user_id=user_id,
+        files_json=json.dumps(manifest, ensure_ascii=False),
+        total_bytes=total_bytes,
+        status="UPLOADING",
+        progress=0,
+    )
+    db.add(row)
+    db.commit()
+    return {
+        "upload_id": upload_id,
+        "status": "UPLOADING",
+        "chunk_size": CONTACT_SHEET_CHUNK_BYTES,
+        "files": manifest,
+        "total_bytes": total_bytes,
+        "billable": False,
+    }
+
+
+@router.post("/contact-sheet/uploads/{upload_id}/chunk")
+async def upload_contact_sheet_chunk(
+    upload_id: str,
+    file_index: int = Form(...),
+    chunk_index: int = Form(...),
+    chunk: UploadFile = File(...),
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Upload one small, retryable chunk. A duplicate identical chunk is idempotent."""
+    session = db.query(GPTContactSheetUpload).filter(
+        GPTContactSheetUpload.upload_id == upload_id,
+        GPTContactSheetUpload.user_id == user_id,
+    ).first()
+    if session is None:
+        raise HTTPException(status_code=404, detail="Сессия загрузки не найдена или истекла.")
+    if session.status != "UPLOADING":
+        raise HTTPException(status_code=409, detail="Эта загрузка уже закрыта для приёма частей.")
+
+    manifest = json.loads(session.files_json or "[]")
+    if file_index < 0 or file_index >= len(manifest):
+        raise HTTPException(status_code=400, detail="Некорректный номер исходного файла.")
+    file_spec = manifest[file_index]
+    chunk_count = int(file_spec["chunk_count"])
+    if chunk_index < 0 or chunk_index >= chunk_count:
+        raise HTTPException(status_code=400, detail="Некорректный номер части файла.")
+
+    expected_size = min(
+        CONTACT_SHEET_CHUNK_BYTES,
+        int(file_spec["size"]) - chunk_index * CONTACT_SHEET_CHUNK_BYTES,
+    )
+    data = await chunk.read(CONTACT_SHEET_CHUNK_BYTES + 1)
+    if len(data) != expected_size:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Часть {chunk_index + 1} файла {file_spec['name']} имеет неверный размер. Повторите загрузку этой части.",
+        )
+    digest = hashlib.sha256(data).hexdigest()
+    existing = db.query(GPTContactSheetChunk).filter(
+        GPTContactSheetChunk.upload_id == upload_id,
+        GPTContactSheetChunk.file_index == file_index,
+        GPTContactSheetChunk.chunk_index == chunk_index,
+    ).first()
+    if existing is not None:
+        if existing.sha256 == digest:
+            return {"saved": True, "duplicate": True, "file_index": file_index, "chunk_index": chunk_index}
+        raise HTTPException(status_code=409, detail="Эта часть уже загружена с другим содержимым.")
+
+    db.add(GPTContactSheetChunk(
+        upload_id=upload_id,
+        file_index=file_index,
+        chunk_index=chunk_index,
+        data=data,
+        size_bytes=len(data),
+        sha256=digest,
+    ))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.query(GPTContactSheetChunk).filter(
+            GPTContactSheetChunk.upload_id == upload_id,
+            GPTContactSheetChunk.file_index == file_index,
+            GPTContactSheetChunk.chunk_index == chunk_index,
+        ).first()
+        if existing is None or existing.sha256 != digest:
+            raise HTTPException(status_code=409, detail="Не удалось безопасно сохранить часть файла. Повторите загрузку.")
+        return {"saved": True, "duplicate": True, "file_index": file_index, "chunk_index": chunk_index}
+    return {"saved": True, "duplicate": False, "file_index": file_index, "chunk_index": chunk_index, "size_bytes": len(data)}
+
+
+@router.post("/contact-sheet/uploads/{upload_id}/complete", status_code=202)
+async def complete_contact_sheet_upload(
+    upload_id: str,
+    background_tasks: BackgroundTasks,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Validate all chunks and queue contact-sheet processing without holding HTTP open."""
+    session = db.query(GPTContactSheetUpload).filter(
+        GPTContactSheetUpload.upload_id == upload_id,
+        GPTContactSheetUpload.user_id == user_id,
+    ).with_for_update().first()
+    if session is None:
+        raise HTTPException(status_code=404, detail="Сессия загрузки не найдена или истекла.")
+    if session.status in {"PROCESSING", "COMPLETED"}:
+        return {"upload_id": upload_id, "status": session.status, "progress": session.progress}
+    if session.status != "UPLOADING":
+        raise HTTPException(status_code=409, detail="Загрузка находится в состоянии ошибки. Создайте новую.")
+
+    manifest = json.loads(session.files_json or "[]")
+    missing = []
+    for file_index, file_spec in enumerate(manifest):
+        stored_count = db.query(func.count(GPTContactSheetChunk.id)).filter(
+            GPTContactSheetChunk.upload_id == upload_id,
+            GPTContactSheetChunk.file_index == file_index,
+        ).scalar() or 0
+        expected_count = int(file_spec["chunk_count"])
+        if stored_count != expected_count:
+            missing.append(f"{file_spec['name']}: {stored_count}/{expected_count}")
+    if missing:
+        raise HTTPException(status_code=409, detail="Не все части файлов загружены: " + "; ".join(missing))
+
+    session.status = "PROCESSING"
+    session.progress = 0
+    session.updated_at = datetime.utcnow()
+    db.commit()
+    background_tasks.add_task(_process_contact_sheet_upload_background, upload_id)
+    return {
+        "upload_id": upload_id,
+        "status": "PROCESSING",
+        "message": "Исходники загружены. Контактный лист собирается в фоне; соединение с браузером больше не удерживается.",
+    }
+
+
+@router.get("/contact-sheet/uploads/{upload_id}/status")
+async def contact_sheet_upload_status(
+    upload_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    session = db.query(GPTContactSheetUpload).filter(
+        GPTContactSheetUpload.upload_id == upload_id,
+        GPTContactSheetUpload.user_id == user_id,
+    ).first()
+    if session is None:
+        raise HTTPException(status_code=404, detail="Сессия контактного листа не найдена.")
+    manifest = json.loads(session.files_json or "[]")
+    return {
+        "upload_id": upload_id,
+        "status": session.status,
+        "progress": session.progress,
+        "total_files": len(manifest),
+        "error": session.error,
+    }
+
+
+@router.delete("/contact-sheet/uploads/{upload_id}")
+async def abort_contact_sheet_upload(
+    upload_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Discard an incomplete upload and free temporary database storage."""
+    session = db.query(GPTContactSheetUpload).filter(
+        GPTContactSheetUpload.upload_id == upload_id,
+        GPTContactSheetUpload.user_id == user_id,
+    ).first()
+    if session is None:
+        return {"deleted": True}
+    if session.status == "PROCESSING":
+        raise HTTPException(status_code=409, detail="Контактный лист уже собирается. Дождитесь результата.")
+    db.query(GPTContactSheetChunk).filter(
+        GPTContactSheetChunk.upload_id == upload_id
+    ).delete(synchronize_session=False)
+    db.delete(session)
+    db.commit()
+    return {"deleted": True}
+
+
+@router.get("/contact-sheet/uploads/{upload_id}/result")
+async def contact_sheet_upload_result(
+    upload_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    session = db.query(GPTContactSheetUpload).filter(
+        GPTContactSheetUpload.upload_id == upload_id,
+        GPTContactSheetUpload.user_id == user_id,
+    ).first()
+    if session is None:
+        raise HTTPException(status_code=404, detail="Сессия контактного листа не найдена.")
+    if session.status != "COMPLETED" or not session.result_data:
+        raise HTTPException(status_code=409, detail="Контактный лист ещё не готов.")
+    result_data = bytes(session.result_data)
+    return {
+        "image_base64": base64.b64encode(result_data).decode("ascii"),
+        "mime_type": session.result_mime or "image/jpeg",
+        "filename": "character-contact-sheet.jpg",
+        "billable": False,
+        "model_called": False,
+        "source_count": len(json.loads(session.files_json or "[]")),
+        "message": "Контактный лист собран бесплатно. Платная генерация GPT не выполнялась.",
+    }
 
 @router.post("/contact-sheet")
 async def create_free_contact_sheet(
