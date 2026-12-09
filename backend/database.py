@@ -16,6 +16,8 @@ from sqlalchemy import (
     Float,
     DateTime,
     Text,
+    LargeBinary,
+    UniqueConstraint,
 )
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
@@ -150,6 +152,41 @@ class GPTImageBatch(Base):
     updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
     completed_at = Column(DateTime, nullable=True)
 
+
+
+class GPTContactSheetUpload(Base):
+    """Resumable upload session for a free per-character contact sheet."""
+    __tablename__ = "gpt_contact_sheet_uploads"
+
+    id = Column(Integer, primary_key=True, index=True)
+    upload_id = Column(String(64), unique=True, index=True, nullable=False)
+    user_id = Column(String, index=True, nullable=False)
+    files_json = Column(Text, nullable=False)
+    total_bytes = Column(Integer, nullable=False, default=0)
+    status = Column(String(24), index=True, nullable=False, default="UPLOADING")
+    progress = Column(Integer, nullable=False, default=0)
+    result_data = Column(LargeBinary, nullable=True)
+    result_mime = Column(String(64), nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class GPTContactSheetChunk(Base):
+    """Temporary DB-backed chunks make large RAW uploads resumable and proxy-safe."""
+    __tablename__ = "gpt_contact_sheet_chunks"
+    __table_args__ = (
+        UniqueConstraint("upload_id", "file_index", "chunk_index", name="uq_gpt_contact_sheet_chunk"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    upload_id = Column(String(64), index=True, nullable=False)
+    file_index = Column(Integer, nullable=False)
+    chunk_index = Column(Integer, nullable=False)
+    data = Column(LargeBinary, nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 def init_db():
     """Создаёт отсутствующие таблицы. Существующие таблицы не пересоздаются."""
