@@ -200,5 +200,61 @@ class RegionalFeatureCandidateTests(unittest.TestCase):
         self.assertFalse(metadata["candidate_ready"])
 
 
+# Geometry-preservation regression tests: all regional crops must share one
+# similarity transform, never independent local warps.
+class FaceGeometryPreservationTests(unittest.TestCase):
+    def test_regional_candidate_uses_one_shared_uniform_transform(self):
+        source_profile = _regional_profile()
+        target_profile = _regional_profile(dx=5.0, dy=-3.0)
+        with patch("routers.create_studio_pose_matching.analyse_face_pose", lambda _data: target_profile):
+            candidate, metadata = build_regional_feature_restore_candidate(
+                _image_bytes((180, 130, 110)),
+                _image_bytes((35, 45, 55)),
+                source_profile,
+            )
+        self.assertTrue(metadata["candidate_ready"], metadata)
+        self.assertEqual(metadata["transform_model"], "single_similarity_uniform_scale")
+        applied = [metadata["regions"][name] for name in metadata["regions_applied"]]
+        scales = [item["shared_scale"] for item in applied]
+        self.assertTrue(scales)
+        self.assertLess(max(scales) - min(scales), 1e-7)
+        self.assertLess(metadata["global_alignment"]["anisotropy"], 0.002)
+
+    def test_local_feature_stretch_is_skipped_instead_of_getting_its_own_warp(self):
+        source_profile = _regional_profile()
+        target_profile = _regional_profile(dx=5.0, dy=-3.0)
+        # Distort one eye region in the target. A per-region transform could
+        # fit this patch by stretching it; the shared-transform policy must
+        # reject only that region and keep the rest aligned as one face.
+        ids = REGION_IDS["right_eye_brow"]
+        centre_x, centre_y = 327.0 + 5.0, 245.0 - 3.0
+        for landmark_id in ids:
+            key = str(landmark_id)
+            x, y = target_profile["keypoints"][key]
+            px, py = x * 512.0, y * 768.0
+            px = centre_x + (px - centre_x) * 1.18
+            py = centre_y + (py - centre_y) * 0.90
+            target_profile["keypoints"][key] = [px / 512.0, py / 768.0]
+
+        with patch("routers.create_studio_pose_matching.analyse_face_pose", lambda _data: target_profile):
+            candidate, metadata = build_regional_feature_restore_candidate(
+                _image_bytes((180, 130, 110)),
+                _image_bytes((35, 45, 55)),
+                source_profile,
+            )
+        self.assertTrue(metadata["candidate_ready"], metadata)
+        self.assertNotIn("right_eye_brow", metadata["regions_applied"])
+        self.assertIn("left_eye_brow", metadata["regions_applied"])
+        self.assertIn("nose", metadata["regions_applied"])
+        self.assertIn("единым преобразованием", metadata["regions"]["right_eye_brow"]["reason"].lower())
+
+    def test_full_face_restore_rejects_unexpected_face_scale_ratio(self):
+        output_profile = _profile(dx=5, dy=-3, yaw=2.0, expression=0.21)
+        output_profile["face_width_px"] = 240
+        result, metadata = FeatureRestoreTests()._run_with_profile(output_profile, expression=0.20)
+        self.assertFalse(metadata["applied"])
+        self.assertGreater(metadata["alignment"]["scale_ratio_error"], 0.12)
+
+
 if __name__ == "__main__":
     unittest.main()
