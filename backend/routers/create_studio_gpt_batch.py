@@ -141,6 +141,18 @@ FACE_TEMPLATE_HEAD_POSE_PROMPT = """
 СОХРАНЕНИЕ РАКУРСА КОНКРЕТНОГО ШАБЛОНА. Голова, шея и плечи должны образовывать естественную позу, показанную в последнем изображении сцены. Сохрани видимый поворот головы влево/вправо, наклон к плечу, поднятие или опускание подбородка и направление взгляда. Не превращай полуоборот или взгляд вверх во фронтальный портрет. Не разворачивай лицо отдельно от черепа и не оставляй шею/плечи в одном направлении при лице, смотрящем в другом. Не меняй позу ради упрощения распознавания. Если исходный ракурс не позволяет точно воспроизвести сцену, используй ближайший естественный поворот, сохраняя узнаваемую геометрию головы.
 """.strip()
 
+FACE_POSE_TRANSFER_PROMPT = """
+ОБЯЗАТЕЛЬНЫЙ ПЕРЕНОС ПОВОРОТА ГОЛОВЫ ИЗ ШАБЛОНА. В этом задании исходное лицо снято под другим углом, поэтому не сохраняй его фронтальную ориентацию. Изобрази того же ребёнка с поворотом всей головы в трёхмерном пространстве так, как показано в последнем изображении сцены: повтори направление и величину поворота, наклон, положение подбородка и направление взгляда. Это должен быть поворот всей головы вместе с черепом, ушами, щеками, носом, глазами и линией челюсти, а не только перевод зрачков. Допускай естественное перспективное изменение видимости дальней щеки, глаза и уха; не делай обе стороны лица одинаково видимыми искусственно. Сохраняй индивидуальную анатомию, возраст, форму черт и естественную асимметрию исходного ребёнка, не растягивай и не сплющивай лицо. Не копируй внешность ребёнка с шаблона — используй шаблон только как ориентир позы и композиции. Не приклеивай фронтальное лицо на повернутую голову.
+""".strip()
+
+FACE_GEOMETRY_POSE_TRANSFER_PROMPT = """
+ГЕОМЕТРИЯ ЛИЦА ПРИ ИЗМЕНЕНИИ РАКУРСА. Сохрани анатомические пропорции и индивидуальные черты ребёнка, но не сохраняй фронтальную двумерную проекцию исходника, если шаблон требует полуоборота. Перестрой видимость лица естественной перспективой при повороте всей головы: дальняя щека, глаз и ухо должны быть видны меньше или частично скрыты в соответствии с углом сцены, нос и центральная линия лица должны иметь естественное перспективное смещение. Не применяй неравномерное масштабирование, растяжение, mesh warp или независимое перемещение черт. Не выравнивай глаза по фронтальной оси. Если точный угол нельзя надёжно вывести из реальных ракурсов, выбери ближайший естественный поворот, который всё ещё заметно ближе к сцене, чем фронтальный портрет.
+""".strip()
+
+FACE_HEAD_BODY_POSE_TRANSFER_PROMPT = """
+СОГЛАСОВАНИЕ ПОВЁРНУТОЙ ГОЛОВЫ С ТЕЛОМ. Положение головы должно следовать сцене и естественно продолжаться через шею к плечам. Поворачивай череп и лицо как единый объём; не оставляй шею, затылок и волосы в прежнем фронтальном положении при повёрнутых только глазах. Сохрани естественный угол линии челюсти, видимость ушей, объём затылка и соединение шеи с плечами. Не возвращай голову во фронтальное положение ради упрощения сходства. Не деформируй голову и не создавай эффект приклеенного лица.
+""".strip()
+
 FACE_GEOMETRY_PRESERVATION_PROMPT = """
 СОХРАНЯЙ ЕСТЕСТВЕННУЮ ГЕОМЕТРИЮ ЛИЦА И ГОЛОВЫ. Не вытягивай, не сжимай и не уплощай голову или лицо; сохраняй исходное соотношение ширины и высоты, объём лба и щёк, челюсть, подбородок, расстояние и размер глаз, длину носа и расстояния между чертами. Не создавай чрезмерную фронтальную симметрию. Голова должна оставаться цельным трёхмерным объёмом, естественно соединённым с шеей и плечами; её поворот и наклон должны согласовываться с корпусом и перспективой камеры. Не создавай эффект приклеенного фронтального лица на повёрнутом теле. Если поза шаблона конфликтует с реальными ракурсами, адаптируй позу или кадрирование, но не деформируй голову. Запрещены perspective warp, mesh warp и локальное растягивание черт.
 """.strip()
@@ -1719,10 +1731,14 @@ async def enqueue_direct_gpt_image_series(
                 prompt += "\n\n" + identity_prompt
             if face_lock_payload:
                 prompt += "\n\n" + FACE_MASKED_EDIT_INSTRUCTIONS
+            elif identity_match.get("pose_transfer_required"):
+                prompt += "\n\n" + FACE_POSE_TRANSFER_PROMPT
+                prompt += "\n\n" + FACE_GEOMETRY_POSE_TRANSFER_PROMPT
+                prompt += "\n\n" + FACE_HEAD_BODY_POSE_TRANSFER_PROMPT
             else:
                 prompt += "\n\n" + FACE_TEMPLATE_HEAD_POSE_PROMPT
-            prompt += "\n\n" + FACE_GEOMETRY_PRESERVATION_PROMPT
-            prompt += "\n\n" + FACE_HEAD_BODY_NATURALNESS_PROMPT
+                prompt += "\n\n" + FACE_GEOMETRY_PRESERVATION_PROMPT
+                prompt += "\n\n" + FACE_HEAD_BODY_NATURALNESS_PROMPT
             prompt += "\n\n" + FACE_HAIR_HEADWEAR_INTEGRATION_PROMPT
 
             task_id = str(spec.get("task_id") or uuid.uuid4().hex).strip()
@@ -1743,6 +1759,8 @@ async def enqueue_direct_gpt_image_series(
                 "pixel_restore_enabled": bool(face_lock_payload and face_lock_payload.get("restore_original_pixels")),
                 "feature_restore_enabled": bool(face_lock_payload and face_lock_payload.get("restore_face_features")),
                 "face_lock_skip_reason": identity_match.get("face_lock_skip_reason"),
+                "pose_transfer_required": bool(identity_match.get("pose_transfer_required")),
+                "pose_transfer_reason": identity_match.get("pose_transfer_reason"),
                 "deltas": identity_match.get("deltas"),
                 "score": identity_match.get("score"),
                 "orientation_rotation_ccw": int(identity_match.get("source_pose", {}).get("orientation_rotation_ccw", 0) or 0),
@@ -1756,7 +1774,12 @@ async def enqueue_direct_gpt_image_series(
                 "source_pose": identity_match.get("source_pose"),
                 "target_pose": identity_match.get("target_pose"),
                 "reference_orientation_audit": source_orientation_audit,
-                "head_pose_prompt_version": "template-pose-preserve-v1",
+                "head_pose_prompt_version": (
+                    "template-pose-transfer-v2" if identity_match.get("pose_transfer_required")
+                    else "template-pose-preserve-v1"
+                ),
+                "pose_transfer_required": bool(identity_match.get("pose_transfer_required")),
+                "pose_transfer_reason": identity_match.get("pose_transfer_reason"),
                 "headwear_prompt_version": "natural-headwear-fit-v2",
             }
             tasks.append({
@@ -2319,6 +2342,8 @@ def _save_face_diagnostic_bundle(
         "target_pose": identity.get("target_pose"),
         "reference_orientation_audit": identity.get("reference_orientation_audit"),
         "head_pose_prompt_version": identity.get("head_pose_prompt_version"),
+        "pose_transfer_required": bool(identity.get("pose_transfer_required")),
+        "pose_transfer_reason": identity.get("pose_transfer_reason"),
         "headwear_prompt_version": identity.get("headwear_prompt_version"),
         "face_lock_sent_to_openai": bool((payload.get("face_lock") or {}).get("mask_png_b64")),
         "face_mask_mode": (payload.get("face_lock") or {}).get("mode"),
