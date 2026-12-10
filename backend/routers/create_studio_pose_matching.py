@@ -872,6 +872,26 @@ def _pose_deltas(source: dict[str, Any], target: dict[str, Any]) -> dict[str, fl
     }
 
 
+POSE_TRANSFER_YAW_THRESHOLD_DEG = 8.0
+POSE_TRANSFER_PITCH_THRESHOLD_DEG = 7.0
+POSE_TRANSFER_ROLL_THRESHOLD_DEG = 6.0
+
+
+def _requires_pose_transfer(deltas: dict[str, float | None] | None) -> bool:
+    """Whether the template asks for a head rotation that a protected mask would freeze."""
+    if not deltas:
+        return False
+    thresholds = (
+        ("yaw_deg", POSE_TRANSFER_YAW_THRESHOLD_DEG),
+        ("pitch_deg", POSE_TRANSFER_PITCH_THRESHOLD_DEG),
+        ("roll_deg", POSE_TRANSFER_ROLL_THRESHOLD_DEG),
+    )
+    return any(
+        deltas.get(name) is not None and float(deltas[name]) > limit
+        for name, limit in thresholds
+    )
+
+
 def _candidate_cost(profile: dict[str, Any], target: dict[str, Any], preferred: bool) -> tuple[float, dict[str, float | None]]:
     deltas = _pose_deltas(profile, target)
     cost = (
@@ -926,6 +946,8 @@ def choose_best_source(
             "pixel_restore": False,
             "feature_restore": False,
             "face_lock_skip_reason": "На шаблоне не удалось надёжно измерить лицо; защитная маска и точечная фиксация отключены.",
+            "pose_transfer_required": False,
+            "pose_transfer_reason": None,
             "score": None,
             "message": (
                 f"Автоподбор: выбрано исходное фото №{selected_index + 1}. "
@@ -938,6 +960,12 @@ def choose_best_source(
         cost, deltas = _candidate_cost(profile, target_profile, index == preferred_source_index)
         ranked.append((cost, index, profile, deltas))
     cost, selected_index, selected_profile, deltas = min(ranked, key=lambda item: item[0])
+    pose_transfer_required = _requires_pose_transfer(deltas)
+    pose_transfer_reason = (
+        "Ракурс шаблона отличается от выбранного оригинала; жёсткая маска зафиксировала бы фронтальное положение головы. "
+        "Маска отключена, чтобы OpenAI мог воспроизвести поворот головы по сцене, используя оригиналы как источники личности."
+        if pose_transfer_required else None
+    )
 
     source_orientation_confidence = selected_profile.get("orientation_confidence", "high")
     orientation_safe = (
@@ -989,36 +1017,45 @@ def choose_best_source(
         message = f"Автоподбор: фото №{selected_index + 1}; ракурс и выражение близки к шаблону. Включена защитная маска FaceLock и точечное восстановление оригинала.{orientation_note}"
     elif close:
         match_class = "CLOSE_GUIDED"
-        # The source and target geometry are close enough for a protected-mask
-        # edit, even when expression differs slightly. Do NOT paste source face
-        # pixels afterwards in this mode: that could create a visible seam.
         face_lock = False
-        face_mask = True
         pixel_restore = False
-        # CLOSE_GUIDED uses a more conservative inner-face feature composite
-        # only when the original and template expressions are close enough.
-        # The final output is checked again after generation using its own
-        # Face Mesh; if pose/alignment does not pass, no pixels are pasted.
-        feature_restore = bool(
-            float(deltas["yaw_deg"]) <= 9.0
-            and float(deltas["pitch_deg"]) <= 8.0
-            and float(deltas["roll_deg"]) <= 6.0
-            and float(deltas["expression"] or 0.0) <= 0.20
-        )
-        face_lock_skip_reason = (
-            "Защитная маска будет отправлена в OpenAI. После генерации будет предпринята точечная подстановка внутренних черт лица "
-            "по ключевым точкам; она применится только при успешном геометрическом контроле."
-            if feature_restore else
-            "Защитная маска будет отправлена в OpenAI; точечное восстановление пропущено из-за слишком большого отличия позы или выражения."
-        )
-        message = (
-            f"Автоподбор: фото №{selected_index + 1}; ракурс достаточно близкий. "
-            + (
-                "Включена защитная маска и проверяемое точечное восстановление лица по ключевым точкам."
-                if feature_restore else
-                "Включена защитная маска; точечное восстановление отключено из-за несовпадения позы/выражения."
+        if pose_transfer_required:
+            # A protected face mask freezes the source head orientation. When
+            # the template asks for a meaningful yaw/pitch/roll change, send
+            # the real identity references and the scene without that mask so
+            # the model can reconstruct the same child in the target pose.
+            face_mask = False
+            feature_restore = False
+            face_lock_skip_reason = pose_transfer_reason
+            message = (
+                f"Автоподбор: фото №{selected_index + 1}; сходство ракурса достаточно близкое, "
+                "но для поворота головы по шаблону защитная маска отключена. "
+                "Оригиналы используются как источники личности, сцена — как обязательный ориентир позы."
             )
-        )
+        else:
+            # Keep the protected mask for near-identical poses. Pixel compositing
+            # remains stricter and is not enabled for CLOSE_GUIDED.
+            face_mask = True
+            feature_restore = bool(
+                float(deltas["yaw_deg"]) <= 9.0
+                and float(deltas["pitch_deg"]) <= 8.0
+                and float(deltas["roll_deg"]) <= 6.0
+                and float(deltas["expression"] or 0.0) <= 0.20
+            )
+            face_lock_skip_reason = (
+                "Защитная маска будет отправлена в OpenAI. После генерации будет предпринята точечная подстановка внутренних черт лица "
+                "по ключевым точкам; она применится только при успешном геометрическом контроле."
+                if feature_restore else
+                "Защитная маска будет отправлена в OpenAI; точечное восстановление пропущено из-за слишком большого отличия позы или выражения."
+            )
+            message = (
+                f"Автоподбор: фото №{selected_index + 1}; ракурс достаточно близкий. "
+                + (
+                    "Включена защитная маска и проверяемое точечное восстановление лица по ключевым точкам."
+                    if feature_restore else
+                    "Включена защитная маска; точечное восстановление отключено из-за несовпадения выражения."
+                )
+            )
     else:
         match_class = "BEST_AVAILABLE"
         face_lock = False
@@ -1048,6 +1085,8 @@ def choose_best_source(
         "pixel_restore": bool(pixel_restore),
         "feature_restore": bool(feature_restore),
         "face_lock_skip_reason": face_lock_skip_reason,
+        "pose_transfer_required": bool(pose_transfer_required),
+        "pose_transfer_reason": pose_transfer_reason,
         "score": round(float(cost), 3),
         "message": message,
     }
