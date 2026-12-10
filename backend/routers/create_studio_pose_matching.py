@@ -305,17 +305,33 @@ def _orientation_metrics(profile: dict[str, Any]) -> dict[str, Any]:
     nose_to_mouth = (mouth_y - nose_y) * normalizer
     anatomy_upright = eye_to_nose > 0.045 and nose_to_mouth > 0.015
 
+    # Face Mesh can return plausible eye/nose/mouth ordering for a raster that
+    # is still upside down. A useful independent warning is iris placement:
+    # (iris centre - eyelid midpoint) / eye height should normally be within
+    # roughly +/-0.6 for a child looking near camera. Values beyond 0.85 are
+    # usually a landmark/orientation failure, not a valid gaze direction.
+    gaze_y = profile.get("gaze_y")
+    gaze_abs = abs(float(gaze_y)) if gaze_y is not None else None
+    gaze_sane = gaze_abs is None or gaze_abs <= 0.85
+    gaze_penalty = 0.0
+    if gaze_abs is not None and gaze_abs > 0.55:
+        gaze_penalty = min(90.0, 22.0 + (gaze_abs - 0.55) * 70.0)
+
     face_aspect = float(profile.get("face_width_px", 1)) / max(float(profile.get("face_height_px", 1)), 1.0)
     score = eye_tilt
     score += max(0.0, 0.045 - eye_to_nose) * 260.0
     score += max(0.0, 0.015 - nose_to_mouth) * 320.0
     score += max(0.0, face_aspect - 1.12) * 18.0
     score += max(0.0, 0.55 - float(profile.get("quality_score", 0.5))) * 8.0
+    score += gaze_penalty
     return {
         "eye_tilt_deg": round(float(eye_tilt), 2),
         "eye_to_nose_ratio": round(float(eye_to_nose), 4),
         "nose_to_mouth_ratio": round(float(nose_to_mouth), 4),
         "anatomy_upright": bool(anatomy_upright),
+        "orientation_gaze_y": round(float(gaze_y), 4) if gaze_y is not None else None,
+        "orientation_gaze_sane": bool(gaze_sane),
+        "orientation_gaze_penalty": round(float(gaze_penalty), 3),
         "orientation_score": round(float(score), 3),
     }
 
@@ -328,6 +344,7 @@ def _orientation_needs_search(profile: dict[str, Any]) -> bool:
         eye_tilt is None
         or float(eye_tilt) > 42.0
         or not metrics.get("anatomy_upright", False)
+        or not metrics.get("orientation_gaze_sane", True)
         or face_aspect > 1.30
     )
 
@@ -395,6 +412,7 @@ def _profile_with_auto_orientation(image: Image.Image, detect_rgb: np.ndarray, f
     if (
         best_rotation == 0
         and best_metrics.get("anatomy_upright") is True
+        and best_metrics.get("orientation_gaze_sane", True) is True
         and best_metrics.get("eye_tilt_deg") is not None
         and float(best_metrics["eye_tilt_deg"]) <= 35.0
     ):
@@ -416,6 +434,7 @@ def _profile_with_auto_orientation(image: Image.Image, detect_rgb: np.ndarray, f
         and (initial is None or score_gain >= 12.0)
         and best_score <= 35.0
         and best_metrics.get("anatomy_upright") is True
+        and best_metrics.get("orientation_gaze_sane", True) is True
         and best_metrics.get("eye_tilt_deg") is not None
         and float(best_metrics["eye_tilt_deg"]) <= 35.0
     )
@@ -603,6 +622,7 @@ def choose_best_source(
             "deltas": None,
             "match_class": "SCENE_FACE_NOT_DETECTED",
             "face_lock": False,
+            "face_lock_skip_reason": "На шаблоне не удалось надёжно измерить лицо; точечная фиксация отключена.",
             "score": None,
             "message": (
                 f"Автоподбор: выбрано исходное фото №{selected_index + 1}. "
@@ -618,6 +638,14 @@ def choose_best_source(
 
     source_orientation_confidence = selected_profile.get("orientation_confidence", "high")
     orientation_safe = source_orientation_confidence in {"high", "medium", "not_applicable"}
+    # Gaze is deliberately a soft secondary signal. Iris landmarks are more
+    # jittery than head pose and can be affected by lighting, eyelids and child
+    # expressions. It must not veto an otherwise close frontal match at the
+    # previous 0.18 threshold. Out-of-range source gaze is handled earlier by
+    # orientation normalization; this delta is only used after that check.
+    gaze_delta = deltas["gaze_y"]
+    gaze_pixel_ok = gaze_delta is None or float(gaze_delta) <= 0.55
+    gaze_close_ok = gaze_delta is None or float(gaze_delta) <= 0.85
     surgical = (
         orientation_safe
         and deltas["yaw_deg"] is not None
@@ -627,18 +655,20 @@ def choose_best_source(
         and float(deltas["pitch_deg"]) <= 7.0
         and float(deltas["roll_deg"]) <= 5.0
         and float(deltas["expression"] or 0.0) <= 0.12
-        and (deltas["gaze_y"] is None or float(deltas["gaze_y"]) <= 0.18)
+        and gaze_pixel_ok
     )
     close = (
-        deltas["yaw_deg"] is not None
+        orientation_safe
+        and deltas["yaw_deg"] is not None
         and deltas["pitch_deg"] is not None
         and deltas["roll_deg"] is not None
         and float(deltas["yaw_deg"]) <= 16.0
         and float(deltas["pitch_deg"]) <= 13.0
         and float(deltas["roll_deg"]) <= 10.0
         and float(deltas["expression"] or 0.0) <= 0.30
-        and (deltas["gaze_y"] is None or float(deltas["gaze_y"]) <= 0.40)
+        and gaze_close_ok
     )
+    face_lock_skip_reason = None
     if surgical:
         match_class = "PIXEL_LOCK"
         face_lock = True
@@ -647,11 +677,17 @@ def choose_best_source(
     elif close:
         match_class = "CLOSE_GUIDED"
         face_lock = False
+        face_lock_skip_reason = "Ракурс или выражение отличаются от шаблона; пиксельное совмещение может дать видимый шов."
         message = f"Автоподбор: фото №{selected_index + 1}; ракурс близкий, но отличается. Лицо будет адаптировано генерацией без жёсткой подстановки пикселей. Проверьте сходство."
     else:
         match_class = "BEST_AVAILABLE"
         face_lock = False
-        message = f"Автоподбор: выбрано лучшее доступное фото №{selected_index + 1}, но ракурс заметно отличается от шаблона. Генерация продолжится; хирургическое сохранение лица не гарантируется."
+        if not orientation_safe:
+            face_lock_skip_reason = "Физическая ориентация выбранного исходника не подтверждена; FaceLock отключён до проверки ориентации."
+            message = f"Автоподбор: фото №{selected_index + 1}, но ориентация исходника не подтверждена. Генерация продолжится без пиксельной фиксации; проверьте сходство."
+        else:
+            face_lock_skip_reason = "Геометрия головы/выражение заметно отличаются от шаблона; точечная фиксация небезопасна."
+            message = f"Автоподбор: выбрано лучшее доступное фото №{selected_index + 1}, но ракурс заметно отличается от шаблона. Генерация продолжится; хирургическое сохранение лица не гарантируется."
     if selected_profile.get("orientation_normalized"):
         rotation = int(selected_profile.get("orientation_rotation_ccw", 0) or 0)
         message += f" Исходник автоматически повёрнут на {rotation}° против часовой стрелки и повторно проанализирован."
@@ -665,6 +701,7 @@ def choose_best_source(
         "deltas": deltas,
         "match_class": match_class,
         "face_lock": face_lock,
+        "face_lock_skip_reason": face_lock_skip_reason,
         "score": round(float(cost), 3),
         "message": message,
     }
