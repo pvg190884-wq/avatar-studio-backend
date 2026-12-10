@@ -24,8 +24,10 @@ def _profile(*, yaw, pitch=-155.0, roll=-2.0, expression=0.2, gaze=0.0):
     }
 
 
-def test_template_turn_disables_mask_that_would_freeze_source_pose():
-    # Reproduces the latest diagnostic: selected source yaw 14.8°, template 27.58°.
+def test_half_turn_with_close_real_source_keeps_mask_to_preserve_identity():
+    # The latest diagnostic has a 12.78-degree delta. In Pose Modes this is
+    # still inside the prior CLOSE_GUIDED envelope, so a real near-half-turn
+    # source is preferred over unnecessary face reconstruction.
     source = _profile(yaw=14.8, pitch=-157.3, roll=-1.52, expression=0.2923, gaze=-0.0899)
     target = _profile(yaw=27.58, pitch=-153.94, roll=-8.51, expression=0.4476, gaze=-0.0643)
 
@@ -33,11 +35,12 @@ def test_template_turn_disables_mask_that_would_freeze_source_pose():
 
     assert result["match_class"] == "CLOSE_GUIDED"
     assert result["deltas"]["yaw_deg"] == pytest.approx(12.78)
-    assert result["pose_transfer_required"] is True
-    assert result["face_mask"] is False
+    assert result["pose_mode"] == "HALF_TURN"
+    assert result["pose_transfer_required"] is False
+    assert result["face_mask"] is True
     assert result["pixel_restore"] is False
     assert result["feature_restore"] is False
-    assert "маска отключена" in result["pose_transfer_reason"].lower()
+    assert "близкий реальный ракурс" in result["message"].lower()
 
 
 def test_near_identical_pose_keeps_existing_face_mask_behavior():
