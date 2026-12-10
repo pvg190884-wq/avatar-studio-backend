@@ -538,3 +538,288 @@ def restore_original_face_aligned(
             generated.close()
         except Exception:
             pass
+
+
+def restore_original_face_features_aligned(
+    source_image_bytes: bytes,
+    generated_image_bytes: bytes,
+    source_pose: dict,
+    max_expression_delta: float = 0.22,
+) -> tuple[bytes, dict]:
+    """Restore the original inner facial region after a safe landmark alignment.
+
+    Unlike the legacy head composite, this routine copies only the inner face
+    skin region (brows, eyes, nose, cheeks and mouth), not the hair silhouette.
+    A similarity transform is estimated from stable landmarks and accepted only
+    when pose and residual checks pass. The boundary is inset and feathered so
+    hair, ears, clothing and scene lighting remain generated. On any ambiguity,
+    the provider image is returned unchanged and a reason is recorded.
+
+    This is deliberately not a face-swap or a non-rigid expression transfer:
+    the source must already be close in head pose and expression. It preserves
+    the selected real face rather than inventing a new expression.
+    """
+    try:
+        import cv2
+        from routers.create_studio_pose_matching import analyse_face_pose
+    except Exception as exc:
+        return generated_image_bytes, {
+            "applied": False,
+            "method": "inner_face_landmark_blend_skipped",
+            "reason": f"Модуль совмещения недоступен: {type(exc).__name__}.",
+        }
+
+    source = None
+    generated = None
+    try:
+        source = _open_rgb(source_image_bytes)
+        generated = Image.open(io.BytesIO(generated_image_bytes))
+        generated = ImageOps.exif_transpose(generated).convert("RGB")
+        generated.load()
+
+        generated_pose = analyse_face_pose(generated_image_bytes)
+        if not generated_pose:
+            return generated_image_bytes, {
+                "applied": False,
+                "method": "inner_face_landmark_blend_skipped",
+                "reason": "На готовом изображении не удалось надёжно найти лицо.",
+            }
+
+        src = source_pose or {}
+        dst = generated_pose
+        src_points_map = src.get("keypoints") or {}
+        dst_points_map = dst.get("keypoints") or {}
+        # These points describe head placement and rigid facial geometry. Mouth
+        # points are intentionally excluded from transform fitting because a
+        # small expression change should not pull the whole face out of shape.
+        stable_ids = ("10", "33", "133", "263", "362", "1", "152", "234", "454")
+        shared_ids = [key for key in stable_ids if key in src_points_map and key in dst_points_map]
+        if len(shared_ids) < 7:
+            return generated_image_bytes, {
+                "applied": False,
+                "method": "inner_face_landmark_blend_skipped",
+                "reason": "Недостаточно стабильных ключевых точек для совмещения лица.",
+            }
+
+        def angle_delta(a, b):
+            delta = abs(float(a) - float(b)) % 360.0
+            return min(delta, 360.0 - delta)
+
+        pose_deltas = {}
+        for field in ("yaw_deg", "pitch_deg", "roll_deg"):
+            a, b = src.get(field), dst.get(field)
+            if a is None or b is None:
+                return generated_image_bytes, {
+                    "applied": False,
+                    "method": "inner_face_landmark_blend_skipped",
+                    "reason": f"Не удалось проверить {field} исходного и готового лица.",
+                }
+            pose_deltas[field] = round(angle_delta(a, b), 3)
+
+        source_expression = src.get("expression_index")
+        generated_expression = dst.get("expression_index")
+        expression_delta = None
+        if source_expression is not None and generated_expression is not None:
+            expression_delta = abs(float(source_expression) - float(generated_expression))
+        if expression_delta is None or expression_delta > float(max_expression_delta):
+            return generated_image_bytes, {
+                "applied": False,
+                "method": "inner_face_landmark_blend_skipped",
+                "reason": "Выражение лица на результате заметно отличается от выбранного оригинала; перенос мог бы изменить мимику или создать шов.",
+                "pose_delta": pose_deltas,
+                "expression_delta": round(expression_delta, 4) if expression_delta is not None else None,
+                "max_expression_delta": float(max_expression_delta),
+            }
+
+        if (
+            pose_deltas["yaw_deg"] > 8.5
+            or pose_deltas["pitch_deg"] > 8.5
+            or pose_deltas["roll_deg"] > 7.5
+        ):
+            return generated_image_bytes, {
+                "applied": False,
+                "method": "inner_face_landmark_blend_skipped",
+                "reason": "Положение головы на результате отличается слишком сильно; оригинальные черты не накладывались, чтобы избежать эффекта наклейки.",
+                "pose_delta": pose_deltas,
+                "expression_delta": round(expression_delta, 4),
+            }
+
+        src_h, src_w = source.height, source.width
+        dst_h, dst_w = generated.height, generated.width
+        source_points = np.asarray(
+            [[float(src_points_map[key][0]) * src_w, float(src_points_map[key][1]) * src_h] for key in shared_ids],
+            dtype=np.float32,
+        )
+        target_points = np.asarray(
+            [[float(dst_points_map[key][0]) * dst_w, float(dst_points_map[key][1]) * dst_h] for key in shared_ids],
+            dtype=np.float32,
+        )
+        source_face_width = max(float(src.get("face_width_px", 1)), 1.0)
+        matrix, inliers = cv2.estimateAffinePartial2D(
+            source_points,
+            target_points,
+            method=cv2.RANSAC,
+            ransacReprojThreshold=max(3.0, source_face_width * 0.018),
+            maxIters=2500,
+            confidence=0.995,
+            refineIters=15,
+        )
+        minimum_inliers = max(6, int(math.ceil(len(shared_ids) * 0.67)))
+        if matrix is None or inliers is None or int(inliers.sum()) < minimum_inliers:
+            return generated_image_bytes, {
+                "applied": False,
+                "method": "inner_face_landmark_blend_skipped",
+                "reason": "Ключевые точки не дали устойчивого геометрического совмещения лица.",
+                "inliers": int(inliers.sum()) if inliers is not None else 0,
+                "landmarks": len(shared_ids),
+                "pose_delta": pose_deltas,
+            }
+
+        projected = cv2.transform(source_points.reshape(1, -1, 2), matrix).reshape(-1, 2)
+        residuals = np.linalg.norm(projected - target_points, axis=1)
+        median_residual = float(np.median(residuals))
+        p90_residual = float(np.percentile(residuals, 90))
+        relative_median = median_residual / source_face_width
+        relative_p90 = p90_residual / source_face_width
+        scale = math.hypot(float(matrix[0, 0]), float(matrix[0, 1]))
+        rotation = abs(math.degrees(math.atan2(float(matrix[1, 0]), float(matrix[0, 0]))))
+        if not (0.78 <= scale <= 1.28) or rotation > 8.0 or relative_median > 0.022 or relative_p90 > 0.045:
+            return generated_image_bytes, {
+                "applied": False,
+                "method": "inner_face_landmark_blend_skipped",
+                "reason": "Геометрическая ошибка совмещения превышает безопасный порог; восстановление отменено.",
+                "alignment": {
+                    "inliers": int(inliers.sum()),
+                    "landmarks": len(shared_ids),
+                    "median_residual_px": round(median_residual, 3),
+                    "p90_residual_px": round(p90_residual, 3),
+                    "relative_median": round(relative_median, 5),
+                    "relative_p90": round(relative_p90, 5),
+                    "scale": round(scale, 4),
+                    "rotation_deg": round(rotation, 2),
+                },
+                "pose_delta": pose_deltas,
+                "expression_delta": round(expression_delta, 4),
+            }
+
+        # Construct a face-only polygon from the full Face Mesh oval. Shrinking
+        # it slightly keeps the seam away from hairline, ears and jaw silhouette.
+        oval_ids = (
+            "10", "338", "297", "332", "284", "251", "389", "356", "454",
+            "323", "361", "288", "397", "365", "379", "378", "400", "377",
+            "152", "148", "176", "149", "150", "136", "172", "58", "132",
+            "93", "234", "127", "162", "21", "54", "103", "67", "109",
+        )
+        if any(key not in src_points_map for key in oval_ids):
+            return generated_image_bytes, {
+                "applied": False,
+                "method": "inner_face_landmark_blend_skipped",
+                "reason": "В профиле исходника отсутствует полный контур лица для мягкого восстановления.",
+                "pose_delta": pose_deltas,
+            }
+
+        oval = np.asarray(
+            [[float(src_points_map[key][0]) * src_w, float(src_points_map[key][1]) * src_h] for key in oval_ids],
+            dtype=np.float32,
+        )
+        center = oval.mean(axis=0, keepdims=True)
+        inset_oval = center + (oval - center) * 0.91
+        supersample = 3
+        mask_image = Image.new("L", (src_w * supersample, src_h * supersample), 0)
+        draw = ImageDraw.Draw(mask_image)
+        draw.polygon(
+            [(int(round(x * supersample)), int(round(y * supersample))) for x, y in inset_oval],
+            fill=255,
+        )
+        mask_image = mask_image.resize((src_w, src_h), Image.Resampling.LANCZOS)
+        blur_radius = max(3.0, min(src_w, src_h) * 0.0025)
+        mask_image = mask_image.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+        source_alpha = np.asarray(mask_image, dtype=np.uint8)
+        mask_image.close()
+
+        source_rgb = np.asarray(source, dtype=np.uint8)
+        warped_rgb = cv2.warpAffine(
+            source_rgb,
+            matrix,
+            (dst_w, dst_h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0),
+        )
+        warped_alpha = cv2.warpAffine(
+            source_alpha,
+            matrix,
+            (dst_w, dst_h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        warped_alpha = cv2.GaussianBlur(
+            np.clip(warped_alpha, 0, 255).astype(np.uint8),
+            (0, 0),
+            sigmaX=max(2.0, float(dst.get("face_width_px", 200)) * 0.018),
+        )
+
+        generated_rgb = np.asarray(generated, dtype=np.uint8)
+        # Match only a restrained low-frequency colour offset in the feathered
+        # boundary. The correction is capped; facial texture and geometry are
+        # still taken from the real original pixels.
+        colour_delta_lab = [0.0, 0.0, 0.0]
+        edge = (warped_alpha >= 35) & (warped_alpha <= 210)
+        if int(edge.sum()) >= 80:
+            source_lab = cv2.cvtColor(warped_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+            target_lab = cv2.cvtColor(generated_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+            delta = np.median(target_lab[edge] - source_lab[edge], axis=0)
+            limits = np.asarray([6.0, 4.0, 4.0], dtype=np.float32)
+            delta = np.clip(delta, -limits, limits)
+            colour_delta_lab = [round(float(value), 3) for value in delta]
+            source_lab += delta.reshape(1, 1, 3)
+            warped_rgb = cv2.cvtColor(np.uint8(np.clip(source_lab, 0, 255)), cv2.COLOR_LAB2RGB)
+
+        alpha = (warped_alpha.astype(np.float32) / 255.0)[:, :, None]
+        composite = np.uint8(np.clip(
+            warped_rgb.astype(np.float32) * alpha + generated_rgb.astype(np.float32) * (1.0 - alpha),
+            0,
+            255,
+        ))
+        output = Image.fromarray(composite, mode="RGB")
+        buffer = io.BytesIO()
+        output.save(buffer, format="PNG", optimize=True)
+        output.close()
+
+        return buffer.getvalue(), {
+            "applied": True,
+            "method": "mediapipe_inner_face_landmark_blend",
+            "restored_region": "inner_face_features",
+            "alignment": {
+                "inliers": int(inliers.sum()),
+                "landmarks": len(shared_ids),
+                "median_residual_px": round(median_residual, 3),
+                "p90_residual_px": round(p90_residual, 3),
+                "relative_median": round(relative_median, 5),
+                "relative_p90": round(relative_p90, 5),
+                "scale": round(scale, 4),
+                "rotation_deg": round(rotation, 2),
+            },
+            "pose_delta": pose_deltas,
+            "expression_delta": round(expression_delta, 4),
+            "colour_delta_lab": colour_delta_lab,
+            "feather_sigma_px": round(max(2.0, float(dst.get("face_width_px", 200)) * 0.018), 2),
+        }
+    except Exception as exc:
+        return generated_image_bytes, {
+            "applied": False,
+            "method": "inner_face_landmark_blend_skipped",
+            "reason": f"Точечное восстановление пропущено из-за ошибки обработки: {type(exc).__name__}.",
+        }
+    finally:
+        if source is not None:
+            try:
+                source.close()
+            except Exception:
+                pass
+        if generated is not None:
+            try:
+                generated.close()
+            except Exception:
+                pass
