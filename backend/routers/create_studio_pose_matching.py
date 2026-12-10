@@ -96,6 +96,27 @@ def _get_face_mesh():
     )
 
 
+def _get_pose_detector():
+    """Optional MediaPipe Pose detector used only to disambiguate 180° rotations.
+
+    FaceMesh alone can return plausible eye/nose/mouth ordering for an upside-down
+    raster. A body-axis check provides an independent gravity cue when shoulders
+    and torso are visible. If Pose is unavailable, the caller must not guess a
+    quarter-turn that cannot be independently verified.
+    """
+    try:
+        import mediapipe as mp
+        pose_api = mp.solutions.pose
+        return pose_api.Pose(
+            static_image_mode=True,
+            model_complexity=0,
+            enable_segmentation=False,
+            min_detection_confidence=0.35,
+        )
+    except Exception:
+        return None
+
+
 def _landmark_xy(landmarks, landmark_id: int, width: int, height: int) -> tuple[float, float]:
     item = landmarks[landmark_id]
     return float(item.x * width), float(item.y * height)
@@ -284,11 +305,11 @@ def _profile_with_mesh(image: Image.Image, detect_rgb: np.ndarray, face_mesh) ->
 
 
 def _orientation_metrics(profile: dict[str, Any]) -> dict[str, Any]:
-    """Estimate whether the raster itself is upright using facial anatomy.
+    """Measure face-level upright cues and face placement in the raster.
 
-    This is deliberately separate from PnP yaw/pitch: a portrait can be stored
-    sideways in its pixels with no EXIF tag, which makes the 3-D pose angles
-    meaningless until the raster is physically rotated.
+    Eye-line horizontality alone is invariant under a 180-degree turn. Face
+    placement and the independent body-axis check below are therefore used as
+    well. These metrics are orientation QC, not identity verification.
     """
     points = profile.get("keypoints") or {}
     required = ("33", "133", "263", "362", "1", "13", "14", "61", "291")
@@ -298,6 +319,8 @@ def _orientation_metrics(profile: dict[str, Any]) -> dict[str, Any]:
             "eye_to_nose_ratio": None,
             "nose_to_mouth_ratio": None,
             "anatomy_upright": False,
+            "face_center_y_norm": None,
+            "face_position_penalty": 100.0,
             "orientation_score": 1_000.0,
         }
 
@@ -305,8 +328,6 @@ def _orientation_metrics(profile: dict[str, Any]) -> dict[str, Any]:
         value = points[key]
         return float(value[0]), float(value[1])
 
-    # Average both corners of each eye. This is less sensitive to one noisy
-    # landmark than using a single outer eye corner.
     eye_left = tuple((a + b) / 2.0 for a, b in zip(xy("33"), xy("133")))
     eye_right = tuple((a + b) / 2.0 for a, b in zip(xy("263"), xy("362")))
     dx = eye_right[0] - eye_left[0]
@@ -319,18 +340,11 @@ def _orientation_metrics(profile: dict[str, Any]) -> dict[str, Any]:
     mouth_y = sum(xy(key)[1] for key in ("13", "14", "61", "291")) / 4.0
     face_height = max(float(profile.get("face_height_px", 1)), 1.0)
     image_height = max(float(profile.get("image_height", 1)), 1.0)
-    # keypoints are normalized to the image; convert their vertical distances
-    # to face-height units so thresholds behave consistently across sizes.
     normalizer = image_height / face_height
     eye_to_nose = (nose_y - eye_mid_y) * normalizer
     nose_to_mouth = (mouth_y - nose_y) * normalizer
     anatomy_upright = eye_to_nose > 0.045 and nose_to_mouth > 0.015
 
-    # Face Mesh can return plausible eye/nose/mouth ordering for a raster that
-    # is still upside down. A useful independent warning is iris placement:
-    # (iris centre - eyelid midpoint) / eye height should normally be within
-    # roughly +/-0.6 for a child looking near camera. Values beyond 0.85 are
-    # usually a landmark/orientation failure, not a valid gaze direction.
     gaze_y = profile.get("gaze_y")
     gaze_abs = abs(float(gaze_y)) if gaze_y is not None else None
     gaze_sane = gaze_abs is None or gaze_abs <= 0.85
@@ -339,12 +353,20 @@ def _orientation_metrics(profile: dict[str, Any]) -> dict[str, Any]:
         gaze_penalty = min(90.0, 22.0 + (gaze_abs - 0.55) * 70.0)
 
     face_aspect = float(profile.get("face_width_px", 1)) / max(float(profile.get("face_height_px", 1)), 1.0)
+    bbox = profile.get("face_bbox") or [0, 0, 0, 0]
+    face_center_y = (float(bbox[1]) + float(bbox[3]) / 2.0) / image_height if len(bbox) >= 4 else None
+    # On a normal standing portrait the head is in the upper part of the frame.
+    # This is only a supporting cue; body pose below has higher priority.
+    face_position_penalty = 0.0
+    if face_center_y is not None and face_center_y > 0.62:
+        face_position_penalty = min(110.0, (face_center_y - 0.62) * 260.0)
+
     score = eye_tilt
     score += max(0.0, 0.045 - eye_to_nose) * 260.0
     score += max(0.0, 0.015 - nose_to_mouth) * 320.0
     score += max(0.0, face_aspect - 1.12) * 18.0
     score += max(0.0, 0.55 - float(profile.get("quality_score", 0.5))) * 8.0
-    score += gaze_penalty
+    score += gaze_penalty + face_position_penalty
     return {
         "eye_tilt_deg": round(float(eye_tilt), 2),
         "eye_to_nose_ratio": round(float(eye_to_nose), 4),
@@ -353,22 +375,171 @@ def _orientation_metrics(profile: dict[str, Any]) -> dict[str, Any]:
         "orientation_gaze_y": round(float(gaze_y), 4) if gaze_y is not None else None,
         "orientation_gaze_sane": bool(gaze_sane),
         "orientation_gaze_penalty": round(float(gaze_penalty), 3),
+        "face_center_y_norm": round(float(face_center_y), 4) if face_center_y is not None else None,
+        "face_position_penalty": round(float(face_position_penalty), 3),
         "orientation_score": round(float(score), 3),
     }
+
+
+def _body_orientation_metrics_from_landmarks(landmarks, width: int, height: int) -> dict[str, Any]:
+    """Return a gravity-oriented score from MediaPipe Pose landmarks.
+
+    We use the shoulder-to-hip direction plus nose-to-shoulder ordering. The
+    ankle axis is a secondary cue when a full-body reference is visible. This
+    remains useful for three-quarter body poses; if visibility is insufficient,
+    status is unknown rather than pretending the image is upright.
+    """
+    def point(index: int, threshold: float = 0.30):
+        try:
+            item = landmarks[index]
+            visibility = float(getattr(item, "visibility", 1.0))
+            if visibility < threshold:
+                return None
+            return (float(item.x), float(item.y))
+        except Exception:
+            return None
+
+    def midpoint(a, b):
+        if a is None or b is None:
+            return None
+        return ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+
+    def down_cos(a, b):
+        if a is None or b is None:
+            return None
+        dx = b[0] - a[0]
+        dy = b[1] - a[1]
+        length = math.hypot(dx, dy)
+        if length < 0.025:
+            return None
+        return dy / length
+
+    nose = point(0, 0.20)
+    left_shoulder, right_shoulder = point(11), point(12)
+    left_hip, right_hip = point(23), point(24)
+    left_ankle, right_ankle = point(27, 0.20), point(28, 0.20)
+    shoulders = midpoint(left_shoulder, right_shoulder)
+    hips = midpoint(left_hip, right_hip)
+    ankles = midpoint(left_ankle, right_ankle)
+
+    torso_down = down_cos(shoulders, hips)
+    legs_down = down_cos(hips, ankles)
+    nose_to_shoulders = (shoulders[1] - nose[1]) if shoulders is not None and nose is not None else None
+
+    shoulder_line_ok = None
+    if left_shoulder is not None and right_shoulder is not None:
+        shoulder_width = max(math.hypot(right_shoulder[0] - left_shoulder[0], right_shoulder[1] - left_shoulder[1]), 1e-6)
+        shoulder_line_ok = abs(right_shoulder[1] - left_shoulder[1]) / shoulder_width <= 0.65
+
+    available = torso_down is not None or nose_to_shoulders is not None
+    if not available:
+        return {
+            "body_pose_available": False,
+            "body_upright": None,
+            "body_orientation_score": 0.0,
+            "torso_down_cos": None,
+            "legs_down_cos": round(float(legs_down), 4) if legs_down is not None else None,
+            "nose_to_shoulders_dy": round(float(nose_to_shoulders), 4) if nose_to_shoulders is not None else None,
+            "body_orientation_reason": "MediaPipe Pose не обнаружил достаточно видимых ориентиров корпуса.",
+        }
+
+    score = 0.0
+    upright_votes = []
+    if torso_down is not None:
+        upright_votes.append(torso_down > 0.25)
+        if torso_down < -0.25:
+            score += 150.0 + abs(torso_down) * 30.0
+        elif torso_down <= 0.25:
+            score += 75.0 + (0.25 - torso_down) * 35.0
+        else:
+            score += (1.0 - torso_down) * 12.0
+    if legs_down is not None:
+        if legs_down < -0.25:
+            score += 65.0 + abs(legs_down) * 20.0
+        elif legs_down < -0.05:
+            score += 25.0
+        else:
+            score += max(0.0, 0.20 - legs_down) * 20.0
+    if nose_to_shoulders is not None:
+        if nose_to_shoulders < 0.015:
+            score += 55.0 + min(40.0, abs(nose_to_shoulders) * 100.0)
+        else:
+            score += max(0.0, 0.08 - nose_to_shoulders) * 30.0
+    if shoulder_line_ok is False:
+        # A tilted shoulder line is possible in real poses, so this is a mild
+        # cue, not a hard fail by itself.
+        score += 12.0
+
+    torso_ok = torso_down is None or torso_down > 0.25
+    legs_ok = legs_down is None or legs_down > -0.25
+    head_ok = nose_to_shoulders is None or nose_to_shoulders > 0.015
+    body_upright = bool((torso_down is not None or nose_to_shoulders is not None) and torso_ok and legs_ok and head_ok)
+    reason = "Корпус ориентирован вертикально." if body_upright else "Ось головы/корпуса указывает на перевёрнутую или боковую ориентацию."
+    return {
+        "body_pose_available": True,
+        "body_upright": body_upright,
+        "body_orientation_score": round(float(score), 3),
+        "torso_down_cos": round(float(torso_down), 4) if torso_down is not None else None,
+        "legs_down_cos": round(float(legs_down), 4) if legs_down is not None else None,
+        "nose_to_shoulders_dy": round(float(nose_to_shoulders), 4) if nose_to_shoulders is not None else None,
+        "shoulder_line_ok": shoulder_line_ok,
+        "body_orientation_reason": reason,
+    }
+
+
+def _body_orientation_metrics(detect_rgb: np.ndarray, pose_detector) -> dict[str, Any]:
+    if pose_detector is None:
+        return {
+            "body_pose_available": False,
+            "body_upright": None,
+            "body_orientation_score": 0.0,
+            "body_orientation_reason": "MediaPipe Pose недоступен; поворот корпуса не подтверждён.",
+        }
+    try:
+        pose_rgb = detect_rgb
+        max_edge = max(pose_rgb.shape[:2])
+        if max_edge > 960:
+            import cv2
+            scale = 960.0 / float(max_edge)
+            pose_rgb = cv2.resize(
+                pose_rgb,
+                (max(1, int(round(pose_rgb.shape[1] * scale))), max(1, int(round(pose_rgb.shape[0] * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        result = pose_detector.process(pose_rgb)
+        pose_landmarks = getattr(result, "pose_landmarks", None)
+        if pose_landmarks is None:
+            return {
+                "body_pose_available": False,
+                "body_upright": None,
+                "body_orientation_score": 0.0,
+                "body_orientation_reason": "MediaPipe Pose не обнаружил корпус.",
+            }
+        return _body_orientation_metrics_from_landmarks(pose_landmarks.landmark, detect_rgb.shape[1], detect_rgb.shape[0])
+    except Exception as exc:
+        return {
+            "body_pose_available": False,
+            "body_upright": None,
+            "body_orientation_score": 0.0,
+            "body_orientation_reason": f"Проверка корпуса недоступна: {type(exc).__name__}.",
+        }
 
 
 def _orientation_needs_search(profile: dict[str, Any]) -> bool:
     metrics = _orientation_metrics(profile)
     eye_tilt = metrics.get("eye_tilt_deg")
     face_aspect = float(profile.get("face_width_px", 1)) / max(float(profile.get("face_height_px", 1)), 1.0)
+    body_upright = profile.get("body_upright")
+    face_center_y = metrics.get("face_center_y_norm")
     return (
         eye_tilt is None
         or float(eye_tilt) > 42.0
         or not metrics.get("anatomy_upright", False)
         or not metrics.get("orientation_gaze_sane", True)
         or face_aspect > 1.30
+        or body_upright is False
+        or (face_center_y is not None and float(face_center_y) > 0.62 and body_upright is not True)
     )
-
 
 def _detection_rgb_for_image(image: Image.Image) -> np.ndarray:
     import cv2
@@ -383,11 +554,13 @@ def _detection_rgb_for_image(image: Image.Image) -> np.ndarray:
     return rgb
 
 
-def _profile_with_auto_orientation(image: Image.Image, detect_rgb: np.ndarray, face_mesh) -> dict[str, Any] | None:
-    """Try quarter-turns only when the pixels appear sideways/upside-down.
+def _profile_with_auto_orientation(image: Image.Image, detect_rgb: np.ndarray, face_mesh, pose_detector=None) -> dict[str, Any] | None:
+    """Choose a raster orientation using face anatomy plus body gravity cues.
 
-    0/90/180/270 degree candidates are ranked by eye-line horizontality and
-    anatomical order (eyes -> nose -> mouth). No image is mirrored or warped.
+    FaceMesh landmarks alone are not sufficient to distinguish 90° from 270°
+    for some upside-down reference photos. A candidate rotation is marked high
+    confidence only when the transformed body axis is independently upright.
+    Ambiguous rotations are left unmodified and are not eligible for FaceLock.
     """
     initial = _profile_with_mesh(image, detect_rgb, face_mesh)
     if initial is None:
@@ -395,14 +568,27 @@ def _profile_with_auto_orientation(image: Image.Image, detect_rgb: np.ndarray, f
         candidates: list[tuple[float, int, dict[str, Any]]] = []
     else:
         initial_metrics = _orientation_metrics(initial)
-        candidates = [(float(initial_metrics["orientation_score"]), 0, initial)]
+        initial_body = _body_orientation_metrics(detect_rgb, pose_detector)
+        initial.update(initial_metrics)
+        initial.update(initial_body)
+        initial_score = float(initial_metrics["orientation_score"]) + float(initial_body.get("body_orientation_score", 0.0))
+        candidates = [(initial_score, 0, initial)]
 
     if initial is not None and not _orientation_needs_search(initial):
+        body_ok = initial.get("body_upright") is True
+        face_center = initial.get("face_center_y_norm")
+        fallback_ok = (
+            initial.get("body_pose_available") is False
+            and face_center is not None
+            and float(face_center) <= 0.60
+            and initial.get("anatomy_upright") is True
+            and float(initial.get("eye_tilt_deg") or 999.0) <= 30.0
+        )
         initial.update({
-            **initial_metrics,
             "orientation_rotation_ccw": 0,
             "orientation_normalized": False,
-            "orientation_confidence": "high",
+            "orientation_confidence": "high" if body_ok else "medium" if fallback_ok else "low",
+            "orientation_verified_by_body": bool(body_ok),
         })
         return initial
 
@@ -413,9 +599,12 @@ def _profile_with_auto_orientation(image: Image.Image, detect_rgb: np.ndarray, f
             candidate = _profile_with_mesh(rotated, candidate_rgb, face_mesh)
             if candidate is None:
                 continue
-            metrics = _orientation_metrics(candidate)
-            candidate.update(metrics)
-            candidates.append((float(metrics["orientation_score"]), rotation_ccw, candidate))
+            face_metrics = _orientation_metrics(candidate)
+            body_metrics = _body_orientation_metrics(candidate_rgb, pose_detector)
+            candidate.update(face_metrics)
+            candidate.update(body_metrics)
+            total_score = float(face_metrics["orientation_score"]) + float(body_metrics.get("body_orientation_score", 0.0))
+            candidates.append((total_score, rotation_ccw, candidate))
         finally:
             rotated.close()
 
@@ -423,49 +612,49 @@ def _profile_with_auto_orientation(image: Image.Image, detect_rgb: np.ndarray, f
         return None
     candidates.sort(key=lambda item: item[0])
     best_score, best_rotation, best_profile = candidates[0]
-    original_score = float(initial_metrics["orientation_score"]) if initial_metrics is not None else 1_000.0
-    score_gain = original_score - best_score
+    original_score = float(candidates[0][0]) if initial is None else float(candidates[0][0])
+    initial_score = next((score for score, rotation, _ in candidates if rotation == 0), 1_000.0)
+    score_gain = initial_score - best_score
     best_metrics = _orientation_metrics(best_profile)
+    body_ok = best_profile.get("body_upright") is True
+    body_available = best_profile.get("body_pose_available") is True
+    face_center = best_metrics.get("face_center_y_norm")
 
-    # A wide bounding box can trigger the search even when the image is
-    # already upright (for example, a three-quarter/profile face). Keep that
-    # original when its eye line and anatomical ordering are already sound.
-    if (
-        best_rotation == 0
+    # A rotated image needs body confirmation. If Pose is unavailable, a single
+    # face-only detector cannot safely distinguish two candidates 180° apart.
+    opposite_rotation = (best_rotation + 180) % 360
+    opposite_score = next((score for score, rotation, _ in candidates if rotation == opposite_rotation), None)
+    opposite_is_ambiguous = opposite_score is not None and abs(float(opposite_score) - float(best_score)) < 18.0
+    face_only_fallback = (
+        not body_available
+        and face_center is not None
+        and float(face_center) <= 0.54
         and best_metrics.get("anatomy_upright") is True
         and best_metrics.get("orientation_gaze_sane", True) is True
         and best_metrics.get("eye_tilt_deg") is not None
-        and float(best_metrics["eye_tilt_deg"]) <= 35.0
-    ):
-        initial.update({
-            **best_metrics,
-            "orientation_rotation_ccw": 0,
-            "orientation_normalized": False,
-            "orientation_confidence": "high",
-        })
-        return initial
-
-    # Rotate only when there is a clear geometric win and the resulting
-    # candidate has a normal anatomical order. Otherwise keep the original
-    # pixels and make the uncertainty visible; do not guess. If the original
-    # orientation had no detectable face, a rotated candidate must still score
-    # well on its own before it can be accepted.
+        and float(best_metrics.get("eye_tilt_deg") or 999.0) <= 25.0
+        and not opposite_is_ambiguous
+        and best_score <= 28.0
+    )
     confident = (
         best_rotation != 0
-        and (initial is None or score_gain >= 12.0)
-        and best_score <= 35.0
+        and score_gain >= 8.0
         and best_metrics.get("anatomy_upright") is True
         and best_metrics.get("orientation_gaze_sane", True) is True
         and best_metrics.get("eye_tilt_deg") is not None
-        and float(best_metrics["eye_tilt_deg"]) <= 35.0
+        and float(best_metrics.get("eye_tilt_deg") or 999.0) <= 35.0
+        and (body_ok or face_only_fallback)
     )
     if confident:
         best_profile.update({
             **best_metrics,
             "orientation_rotation_ccw": int(best_rotation),
             "orientation_normalized": True,
-            "orientation_confidence": "high" if best_score <= 22.0 else "medium",
+            "orientation_confidence": "high" if body_ok else "medium",
             "orientation_score_gain": round(float(score_gain), 3),
+            "orientation_verified_by_body": bool(body_ok),
+            "orientation_opposite_candidate_score": round(float(opposite_score), 3) if opposite_score is not None else None,
+            "orientation_opposite_ambiguous": bool(opposite_is_ambiguous),
         })
         return best_profile
 
@@ -476,11 +665,15 @@ def _profile_with_auto_orientation(image: Image.Image, detect_rgb: np.ndarray, f
         "orientation_rotation_ccw": 0,
         "orientation_normalized": False,
         "orientation_confidence": "low",
+        "orientation_verified_by_body": bool(initial.get("body_upright") is True),
         "orientation_score_gain": round(float(score_gain), 3),
-        "orientation_warning": "Автоматический поворот неоднозначен; исходник оставлен без поворота.",
+        "orientation_warning": (
+            "Автоматический поворот не подтверждён независимой проверкой корпуса; исходник не будет автоматически отправлен в OpenAI."
+        ),
+        "orientation_opposite_candidate_score": round(float(opposite_score), 3) if opposite_score is not None else None,
+        "orientation_opposite_ambiguous": bool(opposite_is_ambiguous),
     })
     return initial
-
 
 def normalize_face_reference_bytes(image_bytes: bytes, rotation_ccw: int) -> tuple[bytes, bool]:
     """Physically apply EXIF and detected quarter-turn to a selected reference.
@@ -515,6 +708,83 @@ def normalize_face_reference_bytes(image_bytes: bytes, rotation_ccw: int) -> tup
         raise PoseMatchingError("Не удалось нормализовать ориентацию исходной фотографии.") from exc
 
 
+def verify_normalized_face_references(
+    image_bytes_list: list[bytes],
+    require_body_for_rotated: list[bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Verify several encoded references with one reused FaceMesh/Pose graph."""
+    flags = list(require_body_for_rotated or [])
+    if len(flags) < len(image_bytes_list):
+        flags.extend([False] * (len(image_bytes_list) - len(flags)))
+    prepared = []
+    results = []
+    pose_detector = None
+    try:
+        for image_bytes in image_bytes_list:
+            image, _rgb, detect_rgb = _prepare_detection_image(image_bytes)
+            prepared.append((image, detect_rgb))
+        with _get_face_mesh() as face_mesh:
+            pose_detector = _get_pose_detector()
+            for index, (image, detect_rgb) in enumerate(prepared):
+                profile = _profile_with_mesh(image, detect_rgb, face_mesh)
+                if profile is None:
+                    results.append({"verified": False, "reason": "После нормализации лицо не обнаружено.", "profile": None})
+                    continue
+                body = _body_orientation_metrics(detect_rgb, pose_detector)
+                face = _orientation_metrics(profile)
+                profile.update(face)
+                profile.update(body)
+                face_center = face.get("face_center_y_norm")
+                face_ok = (
+                    face.get("anatomy_upright") is True
+                    and face.get("orientation_gaze_sane", True) is True
+                    and face.get("eye_tilt_deg") is not None
+                    and float(face.get("eye_tilt_deg") or 999.0) <= 35.0
+                    and face_center is not None
+                    and (float(face_center) <= 0.62 or (body.get("body_upright") is True and float(face_center) <= 0.80))
+                )
+                body_ok = body.get("body_upright") is True
+                body_unknown_fallback = (
+                    body.get("body_pose_available") is False
+                    and not flags[index]
+                    and face_center is not None
+                    and float(face_center) <= 0.56
+                    and face_ok
+                )
+                verified = bool(face_ok and (body_ok or body_unknown_fallback))
+                profile["orientation_verified_by_body"] = True if body_ok else None if body.get("body_pose_available") is False else False
+                results.append({
+                    "verified": verified,
+                    "confidence": "high" if verified and body_ok else "medium" if verified else "low",
+                    "reason": (
+                        "Нормализованный JPEG повторно открыт; лицо и ось корпуса ориентированы вертикально."
+                        if verified and body_ok
+                        else "Нормализованный JPEG прошёл ограниченную проверку положения лица без видимых ориентиров корпуса."
+                        if verified
+                        else body.get("body_orientation_reason") or "Постпроверка JPEG не подтвердила вертикальную ориентацию лица и корпуса."
+                    ),
+                    "face_metrics": face,
+                    "body_metrics": body,
+                    "profile": profile,
+                })
+        return results
+    finally:
+        if pose_detector is not None:
+            try:
+                pose_detector.close()
+            except Exception:
+                pass
+        for image, _detect_rgb in prepared:
+            try:
+                image.close()
+            except Exception:
+                pass
+
+
+def verify_normalized_face_reference(image_bytes: bytes, require_body_for_rotated: bool = False) -> dict[str, Any]:
+    """Single-image wrapper around the batch verifier."""
+    return verify_normalized_face_references([image_bytes], [require_body_for_rotated])[0]
+
 def analyse_face_pose(image_bytes: bytes) -> dict[str, Any] | None:
     """Analyse the largest visible face in one photo. Returns None if absent."""
     image, _rgb, detect_rgb = _prepare_detection_image(image_bytes)
@@ -535,22 +805,25 @@ def analyse_face_poses(
 ) -> list[dict[str, Any] | None]:
     """Analyse references/scenes in one CPU graph; optionally normalize the first N references.
 
-    auto_orient_first_n is used for identity-source uploads only. Template scenes
-    are never automatically rotated because their composition is intentional.
+    Source photos are checked with both FaceMesh and Pose; template scenes are
+    measured for their intended pose but are never auto-rotated.
     """
     if not image_list:
         return []
     auto_orient_first_n = max(0, min(int(auto_orient_first_n), len(image_list)))
     prepared = []
+    pose_detector = None
     try:
         for item in image_list:
             image, _rgb, detect_rgb = _prepare_detection_image(item["data"])
             prepared.append((image, detect_rgb))
         results: list[dict[str, Any] | None] = []
         with _get_face_mesh() as face_mesh:
+            if auto_orient_first_n:
+                pose_detector = _get_pose_detector()
             for index, (image, detect_rgb) in enumerate(prepared):
                 if index < auto_orient_first_n:
-                    results.append(_profile_with_auto_orientation(image, detect_rgb, face_mesh))
+                    results.append(_profile_with_auto_orientation(image, detect_rgb, face_mesh, pose_detector))
                 else:
                     profile = _profile_with_mesh(image, detect_rgb, face_mesh)
                     if profile is not None:
@@ -566,12 +839,16 @@ def analyse_face_poses(
     except Exception as exc:
         raise PoseMatchingError(f"Не удалось измерить группу ракурсов: {type(exc).__name__}.") from exc
     finally:
+        if pose_detector is not None:
+            try:
+                pose_detector.close()
+            except Exception:
+                pass
         for image, _detect_rgb in prepared:
             try:
                 image.close()
             except Exception:
                 pass
-
 
 def _angle_delta(a: float | None, b: float | None) -> float | None:
     if a is None or b is None:
@@ -625,7 +902,9 @@ def choose_best_source(
     valid = [
         (index, profile)
         for index, profile in enumerate(source_profiles)
-        if profile and int(profile.get("face_width_px", 0)) >= 64
+        if profile
+        and int(profile.get("face_width_px", 0)) >= 64
+        and str(profile.get("orientation_confidence", "high")) != "low"
     ]
     if not valid:
         raise PoseMatchingError(
@@ -661,7 +940,14 @@ def choose_best_source(
     cost, selected_index, selected_profile, deltas = min(ranked, key=lambda item: item[0])
 
     source_orientation_confidence = selected_profile.get("orientation_confidence", "high")
-    orientation_safe = source_orientation_confidence in {"high", "medium", "not_applicable"}
+    orientation_safe = (
+        source_orientation_confidence in {"high", "not_applicable"}
+        or (
+            source_orientation_confidence == "medium"
+            and int(selected_profile.get("orientation_rotation_ccw", 0) or 0) == 0
+            and selected_profile.get("orientation_verified_by_body") is not False
+        )
+    )
     # Gaze is deliberately a soft secondary signal. Iris landmarks are more
     # jittery than head pose and can be affected by lighting, eyelids and child
     # expressions. It must not veto an otherwise close frontal match at the
