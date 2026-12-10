@@ -60,6 +60,7 @@ from routers.create_studio_face_lock import (
     restore_original_face_aligned,
     restore_original_face_features_aligned,
     build_regional_feature_restore_candidate,
+    assess_generated_face_geometry,
 )
 from routers.create_studio_pose_matching import (
     PoseMatchingError,
@@ -136,9 +137,12 @@ FACE_POSE_ADAPTIVE_PROMPT = """
 """.strip()
 
 FACE_GEOMETRY_PRESERVATION_PROMPT = """
-СОХРАНЕНИЕ ПРОПОРЦИЙ ЛИЦА — ОБЯЗАТЕЛЬНО. Не вытягивай и не сжимай лицо ни по горизонтали, ни по вертикали. Сохраняй исходное соотношение ширины и высоты лица, ширину щёк и челюсти, расстояние между глазами, размер глаз, длину носа и расстояния между носом, губами и подбородком. Не увеличивай глаза, не сужай щёки или нижнюю челюсть, не удлиняй подбородок. Запрещены perspective warp, mesh warp и локальное растягивание черт. Если шаблон требует другого ракурса, подбирай естественный ракурс головы и композицию, а не деформируй лицо.
+СОХРАНЯЙ ЕСТЕСТВЕННУЮ ГЕОМЕТРИЮ ЛИЦА И ГОЛОВЫ. Не вытягивай, не сжимай и не уплощай голову или лицо; сохраняй исходное соотношение ширины и высоты, объём лба и щёк, челюсть, подбородок, расстояние и размер глаз, длину носа и расстояния между чертами. Не создавай чрезмерную фронтальную симметрию. Голова должна оставаться цельным трёхмерным объёмом, естественно соединённым с шеей и плечами; её поворот и наклон должны согласовываться с корпусом и перспективой камеры. Не создавай эффект приклеенного фронтального лица на повёрнутом теле. Если поза шаблона конфликтует с реальными ракурсами, адаптируй позу или кадрирование, но не деформируй голову. Запрещены perspective warp, mesh warp и локальное растягивание черт.
 """.strip()
 
+FACE_HAIR_HEADWEAR_INTEGRATION_PROMPT = """
+ЕСТЕСТВЕННОЕ СОЕДИНЕНИЕ ВОЛОС И ГОЛОВНОГО УБОРА. Если шапка, кепка или капюшон есть в сцене, они должны физически сидеть по объёму и наклону головы, с правильными перекрытиями и контактными тенями; не парить и не проваливаться в голову. Волосы выходят только из-под открытых краёв и никогда сквозь ткань или макушку. Сохраняй линию роста, цвет, кудри, косички и хвостики; не сплющивай причёску ради шапки. Если головного убора нет, не добавляй его. Голова, волосы, уши и шея должны выглядеть частью одного снимка.
+""".strip()
 
 FACE_SCENE_NO_DETECTION_PROMPT = """
 Лицо человека на сцене не удалось надёжно измерить. Первое изображение — главный оригинал личности; второе, если есть, — только вспомогательный лист настоящих ракурсов; последнее — образец одежды, окружения, реквизита и композиции. Сохраняй естественную позу и узнаваемость человека по исходным фотографиям. Не копируй лицо со сцены и не придумывай неизвестный ракурс.
@@ -1267,6 +1271,8 @@ async def enqueue_gpt_image_job(
             raise HTTPException(status_code=400, detail="Не загружены исходные фотографии личности персонажа.")
         prompt += "\n\n" + FACE_IDENTITY_LOCK_MULTIPLE_SOURCES.format(source_count=len(images))
         prompt += "\n\n" + FACE_GEOMETRY_PRESERVATION_PROMPT
+        prompt += "\n\n" + FACE_HEAD_BODY_NATURALNESS_PROMPT
+        prompt += "\n\n" + FACE_HAIR_HEADWEAR_INTEGRATION_PROMPT
         images.append(await _consume_upload(reference))
         try:
             output_settings = validate_output_settings(settings)
@@ -1627,6 +1633,8 @@ async def enqueue_direct_gpt_image_series(
             if face_lock_payload:
                 prompt += "\n\n" + FACE_MASKED_EDIT_INSTRUCTIONS
             prompt += "\n\n" + FACE_GEOMETRY_PRESERVATION_PROMPT
+            prompt += "\n\n" + FACE_HEAD_BODY_NATURALNESS_PROMPT
+            prompt += "\n\n" + FACE_HAIR_HEADWEAR_INTEGRATION_PROMPT
 
             task_id = str(spec.get("task_id") or uuid.uuid4().hex).strip()
             if len(task_id) > 64 or not all(ch.isalnum() or ch in "-_" for ch in task_id) or task_id in seen_ids:
@@ -2226,6 +2234,7 @@ def _save_face_diagnostic_bundle(
         "face_lock_result": face_lock_result,
         "regional_feature_candidate": (face_lock_result or {}).get("regional_candidate"),
         "regional_candidate_is_delivered": False,
+        "head_geometry_diagnostics": diagnostic.get("head_geometry"),
         "usage": {
             key: billing.get(key)
             for key in ("provider_cost_usd", "image_input_tokens", "text_input_tokens", "image_output_tokens")
@@ -2280,12 +2289,29 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
         identity_match = payload.get("identity_match") or {}
         face_lock_result = billing.get("face_lock_result")
         regional_candidate_bytes = None
+        raw_images = payload.get("images") or []
+        diagnostics_enabled = bool((payload.get("face_diagnostics") or {}).get("enabled"))
+        source_bytes_for_diagnostics = None
+        source_pose_for_diagnostics = (face_lock or {}).get("source_pose") or identity_match.get("source_pose")
+        if diagnostics_enabled and raw_images:
+            try:
+                source_bytes_for_diagnostics = base64.b64decode(raw_images[0]["data"], validate=True)
+                head_geometry = assess_generated_face_geometry(
+                    source_bytes_for_diagnostics,
+                    provider_image_bytes,
+                    source_pose_for_diagnostics or {},
+                )
+                payload.setdefault("face_diagnostics", {})["head_geometry"] = head_geometry
+            except Exception as diagnostic_geometry_exc:
+                payload.setdefault("face_diagnostics", {})["head_geometry"] = {
+                    "status": "unavailable",
+                    "reason": f"{type(diagnostic_geometry_exc).__name__}: {str(diagnostic_geometry_exc)[:180]}",
+                }
         if face_lock and not billing.get("face_lock_attempted"):
-            raw_images = payload.get("images") or []
             if not raw_images:
                 raise RuntimeError("В задании отсутствует оригинал для восстановления защищённого лица.")
-            source_bytes = base64.b64decode(raw_images[0]["data"], validate=True)
-            source_pose = face_lock.get("source_pose") or identity_match.get("source_pose")
+            source_bytes = source_bytes_for_diagnostics or base64.b64decode(raw_images[0]["data"], validate=True)
+            source_pose = source_pose_for_diagnostics
 
             if bool(face_lock.get("restore_face_features")):
                 # CLOSE_GUIDED: restore only the inner facial features after a
@@ -2328,7 +2354,6 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
             # result cannot be damaged by an experimental local warp. It runs
             # only after the standard restore skipped and only when the user
             # explicitly enabled FaceLock diagnostics for this job.
-            diagnostics_enabled = bool((payload.get("face_diagnostics") or {}).get("enabled"))
             if (
                 diagnostics_enabled
                 and bool(face_lock.get("restore_face_features"))
@@ -3126,6 +3151,8 @@ async def enqueue_gpt_image_series(
             else FACE_IDENTITY_LOCK_PRIMARY_ONLY
         )
         prompt += "\n\n" + FACE_GEOMETRY_PRESERVATION_PROMPT
+        prompt += "\n\n" + FACE_HEAD_BODY_NATURALNESS_PROMPT
+        prompt += "\n\n" + FACE_HAIR_HEADWEAR_INTEGRATION_PROMPT
         try:
             settings = validate_output_settings(spec.get("settings", {}))
         except ValueError as exc:
