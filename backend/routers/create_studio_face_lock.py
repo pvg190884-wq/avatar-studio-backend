@@ -1262,3 +1262,174 @@ def restore_original_face_features_aligned(
                 generated.close()
             except Exception:
                 pass
+
+
+def _profile_face_shape_metrics(profile: dict, image_width: int, image_height: int) -> dict[str, float] | None:
+    """Measure 2D face proportions from FaceMesh points, normalized to the face box.
+
+    This is a conservative diagnostic only. It does not estimate the hidden
+    skull, hair volume, neck or body proportions, and must not be interpreted
+    as a full 3D head/body measurement.
+    """
+    points = profile.get("keypoints") or {}
+    bbox = profile.get("face_bbox") or []
+    if len(bbox) != 4:
+        return None
+    face_width = max(float(profile.get("face_width_px") or bbox[2] or 0), 1.0)
+    face_height = max(float(profile.get("face_height_px") or bbox[3] or 0), 1.0)
+
+    def point(key: str) -> tuple[float, float] | None:
+        value = points.get(str(key))
+        if not isinstance(value, (list, tuple)) or len(value) < 2:
+            return None
+        return (float(value[0]) * image_width, float(value[1]) * image_height)
+
+    def distance(first: str, second: str) -> float | None:
+        a, b = point(first), point(second)
+        if a is None or b is None:
+            return None
+        return math.hypot(a[0] - b[0], a[1] - b[1])
+
+    eye_span = distance("33", "263")
+    cheek_span = distance("234", "454")
+    mouth_span = distance("61", "291")
+    nose_tip, chin = point("1"), point("152")
+    nose_to_chin = math.hypot(nose_tip[0] - chin[0], nose_tip[1] - chin[1]) if nose_tip and chin else None
+
+    metrics = {"face_height_to_width": face_height / face_width}
+    if eye_span is not None:
+        metrics["eye_span_to_face_width"] = eye_span / face_width
+    if cheek_span is not None:
+        metrics["cheek_span_to_face_width"] = cheek_span / face_width
+    if mouth_span is not None:
+        metrics["mouth_width_to_face_width"] = mouth_span / face_width
+    if nose_to_chin is not None:
+        metrics["nose_to_chin_to_face_height"] = nose_to_chin / face_height
+    return metrics
+
+
+def compare_face_geometry_profiles(
+    source_profile: dict,
+    generated_profile: dict,
+    source_size: tuple[int, int],
+    generated_size: tuple[int, int],
+    max_pose_delta_deg: float = 8.0,
+) -> dict:
+    """Compare face proportions only when source and result have similar pose.
+
+    Output is observational metadata for diagnostics. It never edits an image,
+    rejects a paid result, or triggers another generation.
+    """
+    def angle_delta(first, second):
+        delta = abs(float(first) - float(second)) % 360.0
+        return min(delta, 360.0 - delta)
+
+    pose_delta = {}
+    for field in ("yaw_deg", "pitch_deg", "roll_deg"):
+        first, second = source_profile.get(field), generated_profile.get(field)
+        if first is None or second is None:
+            return {
+                "status": "unavailable",
+                "reason": f"Невозможно сравнить ракурс: отсутствует {field}.",
+            }
+        pose_delta[field] = round(angle_delta(first, second), 3)
+
+    if any(value > float(max_pose_delta_deg) for value in pose_delta.values()):
+        return {
+            "status": "not_comparable_different_view",
+            "reason": "Ракурс результата отличается от исходника; сравнение фронтальных пропорций может дать ложное срабатывание.",
+            "pose_delta_deg": pose_delta,
+            "max_pose_delta_deg": float(max_pose_delta_deg),
+        }
+
+    source_metrics = _profile_face_shape_metrics(source_profile, source_size[0], source_size[1])
+    generated_metrics = _profile_face_shape_metrics(generated_profile, generated_size[0], generated_size[1])
+    if not source_metrics or not generated_metrics:
+        return {
+            "status": "unavailable",
+            "reason": "Недостаточно ключевых точек для сравнения пропорций лица.",
+            "pose_delta_deg": pose_delta,
+        }
+
+    thresholds = {
+        "face_height_to_width": 0.12,
+        "eye_span_to_face_width": 0.12,
+        "cheek_span_to_face_width": 0.14,
+        "mouth_width_to_face_width": 0.18,
+        "nose_to_chin_to_face_height": 0.14,
+    }
+    drifts = {}
+    warnings = []
+    for name, source_value in source_metrics.items():
+        generated_value = generated_metrics.get(name)
+        if generated_value is None or source_value <= 1e-8:
+            continue
+        relative_drift = abs(generated_value - source_value) / abs(source_value)
+        drifts[name] = round(relative_drift, 4)
+        limit = thresholds.get(name, 0.15)
+        if relative_drift > limit:
+            warnings.append(name)
+
+    return {
+        "status": "review" if warnings else "within_diagnostic_tolerance",
+        "reason": (
+            "Обнаружено изменение одной или нескольких пропорций лица; нужна визуальная проверка."
+            if warnings else
+            "Измеренные пропорции лица находятся в диагностических пределах при близком ракурсе."
+        ),
+        "pose_delta_deg": pose_delta,
+        "source_metrics": {key: round(value, 5) for key, value in source_metrics.items()},
+        "generated_metrics": {key: round(value, 5) for key, value in generated_metrics.items()},
+        "relative_drift": drifts,
+        "warning_metrics": warnings,
+        "thresholds": thresholds,
+        "scope": "2D FaceMesh facial proportions only; not a 3D skull, hair, neck or body measurement",
+    }
+
+
+def assess_generated_face_geometry(
+    source_image_bytes: bytes,
+    generated_image_bytes: bytes,
+    source_pose: dict | None,
+) -> dict:
+    """Create optional diagnostics for head/face proportion changes.
+
+    The comparison is skipped when head pose differs materially. It is never
+    used to alter the delivered image. Call only in the opt-in diagnostic path.
+    """
+    source = None
+    generated = None
+    try:
+        from routers.create_studio_pose_matching import analyse_face_pose
+
+        source = _open_rgb(source_image_bytes)
+        generated = Image.open(io.BytesIO(generated_image_bytes))
+        generated = ImageOps.exif_transpose(generated).convert("RGB")
+        generated.load()
+        generated_profile = analyse_face_pose(generated_image_bytes)
+        if not generated_profile:
+            return {"status": "unavailable", "reason": "На результате не найдено лицо для измерения пропорций."}
+        if not source_pose:
+            return {"status": "unavailable", "reason": "В задании отсутствует профиль выбранного оригинала."}
+        return compare_face_geometry_profiles(
+            source_pose,
+            generated_profile,
+            (source.width, source.height),
+            (generated.width, generated.height),
+        )
+    except Exception as exc:
+        return {
+            "status": "unavailable",
+            "reason": f"Измерение пропорций пропущено: {type(exc).__name__}.",
+        }
+    finally:
+        if source is not None:
+            try:
+                source.close()
+            except Exception:
+                pass
+        if generated is not None:
+            try:
+                generated.close()
+            except Exception:
+                pass
