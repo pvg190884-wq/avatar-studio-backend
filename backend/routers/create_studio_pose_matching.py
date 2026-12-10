@@ -622,7 +622,9 @@ def choose_best_source(
             "deltas": None,
             "match_class": "SCENE_FACE_NOT_DETECTED",
             "face_lock": False,
-            "face_lock_skip_reason": "На шаблоне не удалось надёжно измерить лицо; точечная фиксация отключена.",
+            "face_mask": False,
+            "pixel_restore": False,
+            "face_lock_skip_reason": "На шаблоне не удалось надёжно измерить лицо; защитная маска и точечная фиксация отключены.",
             "score": None,
             "message": (
                 f"Автоподбор: выбрано исходное фото №{selected_index + 1}. "
@@ -672,16 +674,32 @@ def choose_best_source(
     if surgical:
         match_class = "PIXEL_LOCK"
         face_lock = True
+        face_mask = True
+        pixel_restore = True
         orientation_note = " Исходник автоматически повёрнут и приведён к вертикальной ориентации." if selected_profile.get("orientation_normalized") else ""
-        message = f"Автоподбор: фото №{selected_index + 1}; ракурс и выражение близки к шаблону. Включена маска FaceLock с проверкой совмещения.{orientation_note}"
+        message = f"Автоподбор: фото №{selected_index + 1}; ракурс и выражение близки к шаблону. Включена защитная маска FaceLock и точечное восстановление оригинала.{orientation_note}"
     elif close:
         match_class = "CLOSE_GUIDED"
+        # The source and target geometry are close enough for a protected-mask
+        # edit, even when expression differs slightly. Do NOT paste source face
+        # pixels afterwards in this mode: that could create a visible seam.
         face_lock = False
-        face_lock_skip_reason = "Ракурс или выражение отличаются от шаблона; пиксельное совмещение может дать видимый шов."
-        message = f"Автоподбор: фото №{selected_index + 1}; ракурс близкий, но отличается. Лицо будет адаптировано генерацией без жёсткой подстановки пикселей. Проверьте сходство."
+        face_mask = True
+        pixel_restore = False
+        face_lock_skip_reason = (
+            "Защитная маска будет отправлена в OpenAI; точечное наложение исходных пикселей "
+            "пропущено из-за умеренного отличия выражения, чтобы избежать шва."
+        )
+        message = (
+            f"Автоподбор: фото №{selected_index + 1}; ракурс достаточно близкий. "
+            "Включена защитная маска лица; точечное наложение оригинальных пикселей отключено, "
+            "чтобы не получить эффект наклейки. Проверьте сходство."
+        )
     else:
         match_class = "BEST_AVAILABLE"
         face_lock = False
+        face_mask = False
+        pixel_restore = False
         if not orientation_safe:
             face_lock_skip_reason = "Физическая ориентация выбранного исходника не подтверждена; FaceLock отключён до проверки ориентации."
             message = f"Автоподбор: фото №{selected_index + 1}, но ориентация исходника не подтверждена. Генерация продолжится без пиксельной фиксации; проверьте сходство."
@@ -701,6 +719,8 @@ def choose_best_source(
         "deltas": deltas,
         "match_class": match_class,
         "face_lock": face_lock,
+        "face_mask": bool(face_mask),
+        "pixel_restore": bool(pixel_restore),
         "face_lock_skip_reason": face_lock_skip_reason,
         "score": round(float(cost), 3),
         "message": message,
