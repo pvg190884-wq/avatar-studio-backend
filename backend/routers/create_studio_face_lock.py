@@ -487,13 +487,31 @@ def restore_original_face_aligned(
         median_residual = float(np.median(residuals))
         source_face_width = max(float(source_pose.get("face_width_px", 1)), 1.0)
         relative_residual = median_residual / source_face_width
-        scale = math.hypot(float(matrix[0, 0]), float(matrix[0, 1]))
+        scale_x = math.hypot(float(matrix[0, 0]), float(matrix[1, 0]))
+        scale_y = math.hypot(float(matrix[0, 1]), float(matrix[1, 1]))
+        scale = (scale_x + scale_y) / 2.0
+        anisotropy = abs(scale_x - scale_y) / max(scale, 1e-6)
+        expected_scale = max(float(generated_profile.get("face_width_px", 1)), 1.0) / source_face_width
+        scale_ratio_error = abs(scale - expected_scale) / max(expected_scale, 1e-6)
         rotation = abs(math.degrees(math.atan2(float(matrix[1, 0]), float(matrix[0, 0]))))
-        if not (0.72 <= scale <= 1.38) or rotation > 10.0 or relative_residual > 0.025:
+        if (
+            anisotropy > 0.002
+            or scale_ratio_error > 0.12
+            or rotation > 10.0
+            or relative_residual > 0.025
+        ):
             return generated_image_bytes, {
                 "applied": False,
                 "reason": "Для исходного лица потребовалось слишком сильное преобразование; безопасная подстановка отменена.",
-                "alignment": {"scale": round(scale, 4), "rotation_deg": round(rotation, 2), "relative_residual": round(relative_residual, 5)},
+                "alignment": {
+                    "scale": round(scale, 4),
+                    "expected_scale_from_face_width": round(expected_scale, 4),
+                    "scale_ratio_error": round(scale_ratio_error, 5),
+                    "anisotropy": round(anisotropy, 6),
+                    "rotation_deg": round(rotation, 2),
+                    "relative_residual": round(relative_residual, 5),
+                    "transform_model": "single_similarity_uniform_scale",
+                },
             }
 
         source_rgb = np.asarray(source, dtype=np.uint8)
@@ -521,6 +539,10 @@ def restore_original_face_aligned(
                 "median_residual_px": round(median_residual, 3),
                 "relative_residual": round(relative_residual, 5),
                 "scale": round(scale, 4),
+                "expected_scale_from_face_width": round(expected_scale, 4),
+                "scale_ratio_error": round(scale_ratio_error, 5),
+                "anisotropy": round(anisotropy, 6),
+                "transform_model": "single_similarity_uniform_scale",
                 "rotation_deg": round(rotation, 2),
             },
         }
@@ -573,14 +595,14 @@ def build_regional_feature_restore_candidate(
     source_pose: dict,
     max_expression_delta: float = 0.22,
 ) -> tuple[bytes | None, dict]:
-    """Build a diagnostic-only, region-by-region face-restoration candidate.
+    """Build a diagnostic-only candidate using ONE shared similarity transform.
 
-    This is deliberately non-destructive: callers must store the returned
-    candidate separately and must not replace the delivered provider image.
-    Each eye/brow, nose and mouth region is aligned independently with a
-    similarity transform. A region is omitted unless its own dense landmark
-    fit passes strict residual, scale and rotation checks. At least one eye
-    region plus the nose or mouth must pass before a candidate is produced.
+    All restored feature regions (both eyes/brows, nose and mouth) use the same
+    translation, rotation and uniform scale. Independent per-region transforms
+    are intentionally forbidden: they can move features relative to one another
+    and make the face look stretched, narrowed or assembled from separate parts.
+    A region is copied only when its landmarks agree with the shared transform.
+    The candidate is never promoted to the delivered image automatically.
     """
     try:
         import cv2
@@ -609,6 +631,7 @@ def build_regional_feature_restore_candidate(
 
         src = source_pose or {}
         dst = dst_pose
+
         def angle_delta(a, b):
             delta = abs(float(a) - float(b)) % 360.0
             return min(delta, 360.0 - delta)
@@ -640,7 +663,7 @@ def build_regional_feature_restore_candidate(
             return None, {
                 "candidate_ready": False,
                 "method": "regional_feature_candidate_skipped",
-                "reason": "Поза или выражение отличаются сильнее безопасного диапазона; региональное восстановление не выполнялось.",
+                "reason": "Поза или выражение отличаются сильнее безопасного диапазона; геометрическое восстановление не выполнялось.",
                 "pose_delta": pose_deltas,
                 "expression_delta": round(expression_delta, 4) if expression_delta is not None else None,
             }
@@ -649,13 +672,121 @@ def build_regional_feature_restore_candidate(
         dst_map = dst.get("keypoints") or {}
         src_h, src_w = source.height, source.width
         dst_h, dst_w = generated.height, generated.width
-        face_width = max(float(src.get("face_width_px", 1)), 1.0)
+        source_face_width = max(float(src.get("face_width_px", 1)), 1.0)
+        target_face_width = max(float(dst.get("face_width_px", 1)), 1.0)
+        expected_scale = target_face_width / source_face_width
+
+        # One global anchor set determines the only permitted transform. It
+        # spans the forehead, eye corners, nose bridge/tip, cheeks and chin;
+        # mouth landmarks are excluded so expression changes cannot pull the
+        # entire face out of shape.
+        anchor_ids = (
+            "10", "33", "133", "263", "362", "1", "152", "234", "454",
+            "168", "6", "197", "195", "5", "4", "2",
+        )
+        shared_anchor_ids = [key for key in anchor_ids if key in src_map and key in dst_map]
+        if len(shared_anchor_ids) < 9:
+            return None, {
+                "candidate_ready": False,
+                "method": "regional_feature_candidate_skipped",
+                "reason": "Недостаточно общих стабильных ориентиров для единого совмещения лица.",
+                "anchor_landmarks": len(shared_anchor_ids),
+                "pose_delta": pose_deltas,
+                "expression_delta": round(expression_delta, 4),
+            }
+
+        source_anchors = np.asarray(
+            [[float(src_map[key][0]) * src_w, float(src_map[key][1]) * src_h] for key in shared_anchor_ids],
+            dtype=np.float32,
+        )
+        target_anchors = np.asarray(
+            [[float(dst_map[key][0]) * dst_w, float(dst_map[key][1]) * dst_h] for key in shared_anchor_ids],
+            dtype=np.float32,
+        )
+        matrix, anchor_inliers = cv2.estimateAffinePartial2D(
+            source_anchors,
+            target_anchors,
+            method=cv2.RANSAC,
+            ransacReprojThreshold=max(2.0, source_face_width * 0.015),
+            maxIters=2500,
+            confidence=0.995,
+            refineIters=15,
+        )
+        anchor_inlier_count = int(np.count_nonzero(anchor_inliers)) if anchor_inliers is not None else 0
+        minimum_anchor_inliers = max(8, int(math.ceil(len(shared_anchor_ids) * 0.65)))
+        if matrix is None or anchor_inliers is None or anchor_inlier_count < minimum_anchor_inliers:
+            return None, {
+                "candidate_ready": False,
+                "method": "regional_feature_candidate_skipped",
+                "reason": "Единое совмещение всего лица не прошло проверку стабильных ориентиров.",
+                "anchor_landmarks": len(shared_anchor_ids),
+                "anchor_inliers": anchor_inlier_count,
+                "pose_delta": pose_deltas,
+                "expression_delta": round(expression_delta, 4),
+            }
+
+        projected_anchors = cv2.transform(source_anchors.reshape(1, -1, 2), matrix).reshape(-1, 2)
+        anchor_residuals = np.linalg.norm(projected_anchors - target_anchors, axis=1)
+        anchor_inlier_mask = anchor_inliers.reshape(-1).astype(bool)
+        anchor_inlier_residuals = anchor_residuals[anchor_inlier_mask]
+        global_median = float(np.median(anchor_inlier_residuals))
+        global_p90 = float(np.percentile(anchor_inlier_residuals, 90))
+        relative_global_median = global_median / source_face_width
+        relative_global_p90 = global_p90 / source_face_width
+
+        scale_x = math.hypot(float(matrix[0, 0]), float(matrix[1, 0]))
+        scale_y = math.hypot(float(matrix[0, 1]), float(matrix[1, 1]))
+        scale = (scale_x + scale_y) / 2.0
+        anisotropy = abs(scale_x - scale_y) / max(scale, 1e-6)
+        rotation = abs(math.degrees(math.atan2(float(matrix[1, 0]), float(matrix[0, 0]))))
+        scale_ratio_error = abs(scale - expected_scale) / max(expected_scale, 1e-6)
+
+        # estimateAffinePartial2D is a similarity transform, not a general
+        # affine warp. Keep explicit guards so a future implementation cannot
+        # silently introduce different horizontal and vertical scales.
+        if (
+            anisotropy > 0.002
+            or scale_ratio_error > 0.12
+            or rotation > 6.0
+            or relative_global_median > 0.012
+            or relative_global_p90 > 0.028
+        ):
+            return None, {
+                "candidate_ready": False,
+                "method": "regional_feature_candidate_skipped",
+                "reason": "Единое совмещение потребовало бы изменения пропорций или не прошло контроль геометрии лица.",
+                "pose_delta": pose_deltas,
+                "expression_delta": round(expression_delta, 4),
+                "global_alignment": {
+                    "transform_model": "single_similarity_uniform_scale",
+                    "anchor_landmarks": len(shared_anchor_ids),
+                    "anchor_inliers": anchor_inlier_count,
+                    "relative_median": round(relative_global_median, 5),
+                    "relative_p90": round(relative_global_p90, 5),
+                    "scale": round(scale, 4),
+                    "expected_scale_from_face_width": round(expected_scale, 4),
+                    "scale_ratio_error": round(scale_ratio_error, 5),
+                    "anisotropy": round(anisotropy, 6),
+                    "rotation_deg": round(rotation, 2),
+                },
+            }
+
         source_rgb = np.asarray(source, dtype=np.uint8)
         current_rgb = np.asarray(generated, dtype=np.uint8).copy()
-        region_results = {}
-        applied_categories = set()
-        applied_names = []
+        # Warp source pixels once. Every region below reuses this exact same
+        # mapping, preserving the original distances and relative proportions
+        # between the eyes, brows, nose and mouth.
+        warped_source_rgb = cv2.warpAffine(
+            source_rgb,
+            matrix,
+            (dst_w, dst_h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0),
+        )
 
+        region_results = {}
+        applied_names = []
         for region_name, config in _REGIONAL_FEATURE_GROUPS.items():
             region_ids = [str(value) for value in config["ids"] if str(value) in src_map and str(value) in dst_map]
             if len(region_ids) < 8:
@@ -674,78 +805,50 @@ def build_regional_feature_restore_candidate(
                 [[float(dst_map[key][0]) * dst_w, float(dst_map[key][1]) * dst_h] for key in region_ids],
                 dtype=np.float32,
             )
-            matrix, inliers = cv2.estimateAffinePartial2D(
-                source_points,
-                target_points,
-                method=cv2.RANSAC,
-                ransacReprojThreshold=max(1.8, face_width * 0.010),
-                maxIters=2000,
-                confidence=0.995,
-                refineIters=12,
-            )
-            inlier_count = int(np.count_nonzero(inliers)) if inliers is not None else 0
+            projected_points = cv2.transform(source_points.reshape(1, -1, 2), matrix).reshape(-1, 2)
+            residuals = np.linalg.norm(projected_points - target_points, axis=1)
+            region_inlier_mask = residuals <= max(2.0, source_face_width * 0.015)
+            inlier_count = int(np.count_nonzero(region_inlier_mask))
             minimum_inliers = max(6, int(math.ceil(len(region_ids) * 0.65)))
-            if matrix is None or inliers is None or inlier_count < minimum_inliers:
+            if inlier_count < minimum_inliers:
                 region_results[region_name] = {
                     "applied": False,
-                    "reason": "Локальная геометрия области не прошла проверку RANSAC.",
+                    "reason": "Область не совпадает с единым преобразованием лица; локальное растяжение запрещено.",
                     "landmarks": len(region_ids),
                     "inliers": inlier_count,
                 }
                 continue
 
-            projected = cv2.transform(source_points.reshape(1, -1, 2), matrix).reshape(-1, 2)
-            residuals = np.linalg.norm(projected - target_points, axis=1)
-            inlier_mask = inliers.reshape(-1).astype(bool)
-            inlier_residuals = residuals[inlier_mask]
+            inlier_residuals = residuals[region_inlier_mask]
             median_residual = float(np.median(inlier_residuals))
             p90_residual = float(np.percentile(inlier_residuals, 90))
-            relative_median = median_residual / face_width
-            relative_p90 = p90_residual / face_width
-            scale = math.hypot(float(matrix[0, 0]), float(matrix[0, 1]))
-            rotation = abs(math.degrees(math.atan2(float(matrix[1, 0]), float(matrix[0, 0]))))
-            if not (
-                0.90 <= scale <= 1.12
-                and rotation <= 6.0
-                and relative_median <= 0.012
-                and relative_p90 <= 0.028
-            ):
+            relative_median = median_residual / source_face_width
+            relative_p90 = p90_residual / source_face_width
+            if relative_median > 0.012 or relative_p90 > 0.028:
                 region_results[region_name] = {
                     "applied": False,
-                    "reason": "Локальная ошибка совмещения выше безопасного порога.",
+                    "reason": "Ошибка совпадения области выше безопасного порога при общем преобразовании.",
                     "landmarks": len(region_ids),
                     "inliers": inlier_count,
                     "relative_median": round(relative_median, 5),
                     "relative_p90": round(relative_p90, 5),
-                    "scale": round(scale, 4),
-                    "rotation_deg": round(rotation, 2),
                 }
                 continue
 
-            # Build a compact convex-hull matte around this feature group only.
-            # Hairline, jaw silhouette and broad cheek regions are intentionally
-            # excluded; the candidate restores identifiable inner details.
+            # Build a compact matte around the original feature group. The
+            # source region is not independently rescaled or repositioned.
             hull = cv2.convexHull(source_points.reshape(-1, 1, 2))
             hull_points = hull.reshape(-1, 2)
             center = hull_points.mean(axis=0, keepdims=True)
             expanded_hull = center + (hull_points - center) * float(config["expand"])
             region_mask = np.zeros((src_h, src_w), dtype=np.uint8)
             cv2.fillConvexPoly(region_mask, np.round(expanded_hull).astype(np.int32), 255)
-            dilation = max(1, int(round(face_width * 0.012)))
+            dilation = max(1, int(round(source_face_width * 0.012)))
             kernel_size = dilation * 2 + 1
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
             region_mask = cv2.dilate(region_mask, kernel, iterations=1)
-            source_sigma = max(1.5, face_width * 0.012)
+            source_sigma = max(1.5, source_face_width * 0.012)
             region_mask = cv2.GaussianBlur(region_mask, (0, 0), sigmaX=source_sigma)
-
-            warped_rgb = cv2.warpAffine(
-                source_rgb,
-                matrix,
-                (dst_w, dst_h),
-                flags=cv2.INTER_CUBIC,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=(0, 0, 0),
-            )
             warped_alpha = cv2.warpAffine(
                 region_mask,
                 matrix,
@@ -760,27 +863,25 @@ def build_regional_feature_restore_candidate(
                 sigmaX=max(1.5, float(dst.get("face_width_px", 200)) * 0.012),
             )
 
-            # Only a tiny low-frequency boundary correction is allowed; the
-            # actual feature pixels remain sourced from the real photograph.
             edge = (warped_alpha >= 45) & (warped_alpha <= 210)
             if int(edge.sum()) >= 30:
-                source_lab = cv2.cvtColor(warped_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+                source_lab = cv2.cvtColor(warped_source_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
                 target_lab = cv2.cvtColor(current_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
                 delta = np.median(target_lab[edge] - source_lab[edge], axis=0)
                 delta = np.clip(delta, np.asarray([-3.0, -2.0, -2.0]), np.asarray([3.0, 2.0, 2.0]))
-                source_lab += delta.reshape(1, 1, 3)
-                warped_rgb = cv2.cvtColor(np.uint8(np.clip(source_lab, 0, 255)), cv2.COLOR_LAB2RGB)
+                corrected_lab = source_lab + delta.reshape(1, 1, 3)
+                region_source_rgb = cv2.cvtColor(np.uint8(np.clip(corrected_lab, 0, 255)), cv2.COLOR_LAB2RGB)
                 colour_delta = [round(float(value), 3) for value in delta]
             else:
+                region_source_rgb = warped_source_rgb
                 colour_delta = [0.0, 0.0, 0.0]
 
             alpha = warped_alpha.astype(np.float32)[:, :, None] / 255.0
             current_rgb = np.uint8(np.clip(
-                warped_rgb.astype(np.float32) * alpha + current_rgb.astype(np.float32) * (1.0 - alpha),
+                region_source_rgb.astype(np.float32) * alpha + current_rgb.astype(np.float32) * (1.0 - alpha),
                 0,
                 255,
             ))
-            applied_categories.add(str(config["category"]))
             applied_names.append(region_name)
             region_results[region_name] = {
                 "applied": True,
@@ -788,15 +889,14 @@ def build_regional_feature_restore_candidate(
                 "inliers": inlier_count,
                 "relative_median": round(relative_median, 5),
                 "relative_p90": round(relative_p90, 5),
-                "scale": round(scale, 4),
-                "rotation_deg": round(rotation, 2),
+                "shared_scale": round(scale, 4),
+                "shared_rotation_deg": round(rotation, 2),
+                "transform_model": "single_similarity_uniform_scale",
                 "colour_delta_lab": colour_delta,
             }
 
         eye_regions = [name for name in applied_names if name in {"left_eye_brow", "right_eye_brow"}]
         support_region = bool({"nose", "mouth"} & set(applied_names))
-        # Do not generate a candidate from one isolated patch: at least one
-        # eye/brow region and a second central feature region must be stable.
         if not eye_regions or not support_region:
             return None, {
                 "candidate_ready": False,
@@ -804,6 +904,16 @@ def build_regional_feature_restore_candidate(
                 "reason": "Не прошли одновременно область глаз/бровей и носа/рта; кандидат не создавался.",
                 "pose_delta": pose_deltas,
                 "expression_delta": round(expression_delta, 4),
+                "global_alignment": {
+                    "transform_model": "single_similarity_uniform_scale",
+                    "anchor_landmarks": len(shared_anchor_ids),
+                    "anchor_inliers": anchor_inlier_count,
+                    "scale": round(scale, 4),
+                    "expected_scale_from_face_width": round(expected_scale, 4),
+                    "scale_ratio_error": round(scale_ratio_error, 5),
+                    "anisotropy": round(anisotropy, 6),
+                    "rotation_deg": round(rotation, 2),
+                },
                 "regions": region_results,
             }
 
@@ -814,12 +924,24 @@ def build_regional_feature_restore_candidate(
         return buffer.getvalue(), {
             "candidate_ready": True,
             "promoted_to_final": False,
-            "method": "regional_piecewise_affine_candidate",
+            "method": "regional_shared_similarity_candidate",
+            "transform_model": "single_similarity_uniform_scale",
+            "global_alignment": {
+                "anchor_landmarks": len(shared_anchor_ids),
+                "anchor_inliers": anchor_inlier_count,
+                "relative_median": round(relative_global_median, 5),
+                "relative_p90": round(relative_global_p90, 5),
+                "scale": round(scale, 4),
+                "expected_scale_from_face_width": round(expected_scale, 4),
+                "scale_ratio_error": round(scale_ratio_error, 5),
+                "anisotropy": round(anisotropy, 6),
+                "rotation_deg": round(rotation, 2),
+            },
             "regions_applied": applied_names,
             "regions": region_results,
             "pose_delta": pose_deltas,
             "expression_delta": round(expression_delta, 4),
-            "note": "Диагностический кандидат. Финальная фотография не изменена; требуется визуальное одобрение перед включением в production.",
+            "note": "Диагностический кандидат: все области совмещены одним равномерным масштабированием. Никакой локальной деформации нет; финальная фотография не изменена.",
         }
     except Exception as exc:
         return None, {
@@ -980,9 +1102,20 @@ def restore_original_face_features_aligned(
         p90_residual = float(np.percentile(residuals, 90))
         relative_median = median_residual / source_face_width
         relative_p90 = p90_residual / source_face_width
-        scale = math.hypot(float(matrix[0, 0]), float(matrix[0, 1]))
+        scale_x = math.hypot(float(matrix[0, 0]), float(matrix[1, 0]))
+        scale_y = math.hypot(float(matrix[0, 1]), float(matrix[1, 1]))
+        scale = (scale_x + scale_y) / 2.0
+        anisotropy = abs(scale_x - scale_y) / max(scale, 1e-6)
+        expected_scale = max(float(dst.get("face_width_px", 1)), 1.0) / source_face_width
+        scale_ratio_error = abs(scale - expected_scale) / max(expected_scale, 1e-6)
         rotation = abs(math.degrees(math.atan2(float(matrix[1, 0]), float(matrix[0, 0]))))
-        if not (0.78 <= scale <= 1.28) or rotation > 8.0 or relative_median > 0.022 or relative_p90 > 0.045:
+        if (
+            anisotropy > 0.002
+            or scale_ratio_error > 0.12
+            or rotation > 8.0
+            or relative_median > 0.022
+            or relative_p90 > 0.045
+        ):
             return generated_image_bytes, {
                 "applied": False,
                 "method": "inner_face_landmark_blend_skipped",
@@ -995,6 +1128,9 @@ def restore_original_face_features_aligned(
                     "relative_median": round(relative_median, 5),
                     "relative_p90": round(relative_p90, 5),
                     "scale": round(scale, 4),
+                    "expected_scale_from_face_width": round(expected_scale, 4),
+                    "scale_ratio_error": round(scale_ratio_error, 5),
+                    "anisotropy": round(anisotropy, 6),
                     "rotation_deg": round(rotation, 2),
                 },
                 "pose_delta": pose_deltas,
@@ -1098,6 +1234,10 @@ def restore_original_face_features_aligned(
                 "relative_median": round(relative_median, 5),
                 "relative_p90": round(relative_p90, 5),
                 "scale": round(scale, 4),
+                "expected_scale_from_face_width": round(expected_scale, 4),
+                "scale_ratio_error": round(scale_ratio_error, 5),
+                "anisotropy": round(anisotropy, 6),
+                "transform_model": "single_similarity_uniform_scale",
                 "rotation_deg": round(rotation, 2),
             },
             "pose_delta": pose_deltas,
