@@ -170,6 +170,15 @@ FACE_SCENE_NO_DETECTION_PROMPT = """
 """.strip()
 
 
+FACE_FRONTAL_IDENTITY_PROMPT = """
+ФРОНТАЛЬНЫЙ РЕЖИМ — ПРИОРИТЕТ СХОДСТВА. Сохрани исходный овал и отношение ширины лица к высоте, естественную узость щёк, форму челюсти и подбородка, размер и посадку глаз. Не округляй и не утолщай лицо, не расширяй щёки, не увеличивай голову и не меняй расстояния между чертами. Не выполняй перенос позы или повторную реконструкцию лица: адаптируй сцену к естественному фронтальному лицу.
+""".strip()
+
+FACE_PROFILE_LIMIT_PROMPT = """
+ПРОФИЛЬНЫЙ РЕЖИМ — ОГРАНИЧЕНИЕ РЕФЕРЕНСОВ. Используй боковой оригинал, если он приложен. Если бокового снимка нет, не выдумывай точную форму невидимой стороны лица и не меняй подтверждённые черты. Создай наиболее естественный достижимый боковой/трёхчетвертной ракурс по реальным исходникам; точное сходство невидимой стороны не гарантируется.
+""".strip()
+
+
 def _build_identity_contact_sheet(
     sources: list[dict],
     source_profiles: list[dict | None],
@@ -1730,8 +1739,16 @@ async def enqueue_direct_gpt_image_series(
             if identity_prompt:
                 prompt += "\n\n" + identity_prompt
             if face_lock_payload:
+                # Preserve the previously validated mask-first path for frontal
+                # scenes and for half-turn/profile sources that already match.
+                # Keep the geometry/head-body guards that were always present in
+                # PoseAndHeadwearFix; the mask alone is not a replacement for them.
                 prompt += "\n\n" + FACE_MASKED_EDIT_INSTRUCTIONS
+                prompt += "\n\n" + FACE_GEOMETRY_PRESERVATION_PROMPT
+                prompt += "\n\n" + FACE_HEAD_BODY_NATURALNESS_PROMPT
             elif identity_match.get("pose_transfer_required"):
+                # Only reconstruct pose when no sufficiently close real source
+                # exists. Use the transfer-specific geometry guards in this path.
                 prompt += "\n\n" + FACE_POSE_TRANSFER_PROMPT
                 prompt += "\n\n" + FACE_GEOMETRY_POSE_TRANSFER_PROMPT
                 prompt += "\n\n" + FACE_HEAD_BODY_POSE_TRANSFER_PROMPT
@@ -1739,7 +1756,12 @@ async def enqueue_direct_gpt_image_series(
                 prompt += "\n\n" + FACE_TEMPLATE_HEAD_POSE_PROMPT
                 prompt += "\n\n" + FACE_GEOMETRY_PRESERVATION_PROMPT
                 prompt += "\n\n" + FACE_HEAD_BODY_NATURALNESS_PROMPT
+            # These are retained in every mode, including masked frontal edits.
             prompt += "\n\n" + FACE_HAIR_HEADWEAR_INTEGRATION_PROMPT
+            if identity_match.get("pose_mode") == "FRONTAL":
+                prompt += "\n\n" + FACE_FRONTAL_IDENTITY_PROMPT
+            elif identity_match.get("pose_mode") == "PROFILE":
+                prompt += "\n\n" + FACE_PROFILE_LIMIT_PROMPT
 
             task_id = str(spec.get("task_id") or uuid.uuid4().hex).strip()
             if len(task_id) > 64 or not all(ch.isalnum() or ch in "-_" for ch in task_id) or task_id in seen_ids:
@@ -1761,6 +1783,9 @@ async def enqueue_direct_gpt_image_series(
                 "face_lock_skip_reason": identity_match.get("face_lock_skip_reason"),
                 "pose_transfer_required": bool(identity_match.get("pose_transfer_required")),
                 "pose_transfer_reason": identity_match.get("pose_transfer_reason"),
+                "pose_mode": identity_match.get("pose_mode"),
+                "pose_mode_warning": identity_match.get("pose_mode_warning"),
+                "profile_reference_available": bool(identity_match.get("profile_reference_available")),
                 "deltas": identity_match.get("deltas"),
                 "score": identity_match.get("score"),
                 "orientation_rotation_ccw": int(identity_match.get("source_pose", {}).get("orientation_rotation_ccw", 0) or 0),
@@ -1780,6 +1805,9 @@ async def enqueue_direct_gpt_image_series(
                 ),
                 "pose_transfer_required": bool(identity_match.get("pose_transfer_required")),
                 "pose_transfer_reason": identity_match.get("pose_transfer_reason"),
+                "pose_mode": identity_match.get("pose_mode"),
+                "pose_mode_warning": identity_match.get("pose_mode_warning"),
+                "profile_reference_available": bool(identity_match.get("profile_reference_available")),
                 "headwear_prompt_version": "natural-headwear-fit-v2",
             }
             tasks.append({
@@ -2530,7 +2558,7 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
         if identity_match:
             public_identity = {
                 key: identity_match.get(key)
-                for key in ("source_index", "source_name", "match_class", "face_lock", "deltas", "score", "message")
+                for key in ("source_index", "source_name", "match_class", "face_lock", "deltas", "score", "message", "pose_mode", "pose_mode_warning", "profile_reference_available", "pose_transfer_required", "pose_transfer_reason")
                 if key in identity_match
             }
             if face_lock_result is not None:
@@ -3336,7 +3364,7 @@ def _series_status_payload(db: Session, batch_row: GPTImageBatch) -> dict:
         if isinstance(identity_match, dict):
             identity_match = {
                 key: identity_match.get(key)
-                for key in ("source_index", "source_name", "match_class", "face_lock", "face_mask_sent", "pixel_restore_enabled", "feature_restore_enabled", "face_lock_skip_reason", "deltas", "score", "message", "face_lock_result")
+                for key in ("source_index", "source_name", "match_class", "face_lock", "face_mask_sent", "pixel_restore_enabled", "feature_restore_enabled", "face_lock_skip_reason", "deltas", "score", "message", "face_lock_result", "pose_mode", "pose_mode_warning", "profile_reference_available", "pose_transfer_required", "pose_transfer_reason")
                 if key in identity_match
             }
         else:
@@ -3441,7 +3469,7 @@ async def gpt_image_job_status(
     if isinstance(identity_match, dict):
         identity_match = {
             key: identity_match.get(key)
-            for key in ("source_index", "source_name", "match_class", "face_lock", "face_mask_sent", "pixel_restore_enabled", "feature_restore_enabled", "face_lock_skip_reason", "deltas", "score", "message", "face_lock_result")
+            for key in ("source_index", "source_name", "match_class", "face_lock", "face_mask_sent", "pixel_restore_enabled", "feature_restore_enabled", "face_lock_skip_reason", "deltas", "score", "message", "face_lock_result", "pose_mode", "pose_mode_warning", "profile_reference_available", "pose_transfer_required", "pose_transfer_reason")
             if key in identity_match
         }
     else:
