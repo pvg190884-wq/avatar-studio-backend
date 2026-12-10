@@ -43,13 +43,28 @@ POSE_MODEL_POINTS = np.asarray(
 # Store the stable alignment points plus the complete MediaPipe face oval.
 # The extra contour points are required for a softly feathered inner-face
 # composite after generation; they do not affect pose scoring.
-ALIGNMENT_LANDMARK_IDS = (
+# Additional local landmarks are retained for diagnostic, region-specific
+# restoration candidates. They do not change pose ranking or the production
+# mask. The candidate path is observational until explicitly promoted.
+ALIGNMENT_LANDMARK_IDS = tuple(dict.fromkeys((
     10, 33, 133, 159, 145, 263, 362, 386, 374,
     1, 152, 61, 291, 13, 14, 234, 454,
     338, 297, 332, 284, 251, 389, 356, 323, 361, 288,
     397, 365, 379, 378, 400, 377, 148, 176, 149, 150,
     136, 172, 58, 132, 93, 127, 162, 21, 54, 103, 67, 109,
-)
+    # Left eyebrow and eye contour.
+    70, 63, 105, 66, 107, 55, 65, 52, 53, 46,
+    7, 163, 144, 153, 154, 155, 173, 157, 158, 160, 161, 246,
+    # Right eyebrow and eye contour.
+    300, 293, 334, 296, 336, 285, 295, 282, 283, 276,
+    249, 390, 373, 380, 381, 382, 398, 384, 385, 387, 388, 466,
+    # Nose bridge, tip, wings and nostril boundaries.
+    168, 6, 197, 195, 5, 4, 2, 98, 97, 99, 129, 358, 327, 326, 94, 19,
+    # Outer and inner lip contour.
+    146, 91, 181, 84, 17, 314, 405, 321, 375, 308, 324, 318, 402,
+    317, 87, 178, 88, 95, 78, 191, 80, 81, 82, 312, 311, 310,
+    415, 409, 270, 269, 267, 0, 37, 39, 40, 185,
+)))
 
 
 def _open_rgb(image_bytes: bytes) -> Image.Image:
