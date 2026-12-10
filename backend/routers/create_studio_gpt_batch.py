@@ -210,6 +210,11 @@ def _prompt_for_identity_match(match: dict, has_contact_sheet: bool) -> str:
     match_class = str(match.get("match_class") or "BEST_AVAILABLE")
     if match_class == "PIXEL_LOCK":
         prompt = ""
+    elif match_class == "CLOSE_GUIDED" and match.get("face_mask"):
+        # The protected mask already fixes the face region. Do not append the
+        # adaptive-face prompt here: it would contradict the mask instructions
+        # by asking the model to reconstruct/adjust the face.
+        prompt = ""
     elif match_class == "SCENE_FACE_NOT_DETECTED":
         prompt = FACE_SCENE_NO_DETECTION_PROMPT
     else:
@@ -1537,11 +1542,16 @@ async def enqueue_direct_gpt_image_series(
 
             face_lock_payload = None
             diagnostic_mask_error = None
+            # A protected OpenAI edit mask is enabled for both strict PIXEL_LOCK
+            # and geometrically close CLOSE_GUIDED matches. Pixel compositing is
+            # a separate, stricter operation and remains PIXEL_LOCK-only.
+            use_face_mask = bool(identity_match.get("face_mask", identity_match.get("face_lock")))
+            restore_original_pixels = bool(identity_match.get("pixel_restore", identity_match.get("face_lock")))
             # Diagnostic mode is opt-in and captures only the first selected
             # template in this character series. It does not alter model,
             # prompt, image inputs, queue concurrency, quality or billing.
             diagnostic_for_task = bool(face_diagnostics and index == 0)
-            if identity_match.get("face_lock") or diagnostic_for_task:
+            if use_face_mask or diagnostic_for_task:
                 if selected_index not in face_assets_cache:
                     try:
                         face_assets_cache[selected_index] = await asyncio.to_thread(
@@ -1551,27 +1561,33 @@ async def enqueue_direct_gpt_image_series(
                         )
                     except FaceLockError as exc:
                         face_assets_cache[selected_index] = None
-                        if identity_match.get("face_lock"):
-                            # If the strict pixel mask cannot be built, continue on
-                            # the guided path using the same real source, and clearly
-                            # mark that exact pixel preservation is unavailable.
+                        if use_face_mask:
+                            # Fail closed for the mask itself. Keep the selected
+                            # real source, but never claim that a protected mask
+                            # was used when mask construction failed.
                             identity_match["face_lock"] = False
+                            identity_match["face_mask"] = False
+                            identity_match["pixel_restore"] = False
                             identity_match["match_class"] = "CLOSE_GUIDED"
-                            identity_match["face_lock_skip_reason"] = f"Маска FaceLock не построена: {exc}"
+                            identity_match["face_lock_skip_reason"] = f"Защитная маска не построена: {exc}"
                             identity_match["message"] = (
-                                f"Выбрано исходное фото №{selected_index + 1}, но маска точного сохранения не построена ({exc}). "
-                                "Генерация продолжится по лучшему реальному ракурсу; сходство нужно проверить."
+                                f"Выбрано исходное фото №{selected_index + 1}, но защитная маска не построена ({exc}). "
+                                "Генерация продолжится по лучшему реальному ракурсу без FaceLock; сходство нужно проверить."
                             )
+                            use_face_mask = False
+                            restore_original_pixels = False
                         if diagnostic_for_task:
                             diagnostic_mask_error = str(exc)
                 face_assets = face_assets_cache.get(selected_index)
-                if face_assets is not None and identity_match.get("face_lock"):
+                if face_assets is not None and use_face_mask:
                     face_lock_payload = {
-                        "version": "pose-matched-pixel-face-lock-v2",
+                        "version": "pose-matched-mask-first-v3",
                         "mask_png_b64": base64.b64encode(face_assets.mask_png).decode("ascii"),
                         "face_bbox": list(face_assets.face_bbox),
                         "green_screen": bool(face_assets.green_screen),
                         "source_pose": identity_match["source_pose"],
+                        "restore_original_pixels": bool(restore_original_pixels),
+                        "mode": "mask_and_pixel_restore" if restore_original_pixels else "mask_only",
                     }
             else:
                 face_assets = None
@@ -1609,6 +1625,8 @@ async def enqueue_direct_gpt_image_series(
                 "normalized_source_name": selected_source["name"],
                 "match_class": identity_match["match_class"],
                 "face_lock": bool(face_lock_payload),
+                "face_mask_sent": bool(face_lock_payload),
+                "pixel_restore_enabled": bool(face_lock_payload and face_lock_payload.get("restore_original_pixels")),
                 "face_lock_skip_reason": identity_match.get("face_lock_skip_reason"),
                 "deltas": identity_match.get("deltas"),
                 "score": identity_match.get("score"),
@@ -2176,6 +2194,8 @@ def _save_face_diagnostic_bundle(
         "source_pose": identity.get("source_pose"),
         "target_pose": identity.get("target_pose"),
         "face_lock_sent_to_openai": bool((payload.get("face_lock") or {}).get("mask_png_b64")),
+        "face_mask_mode": (payload.get("face_lock") or {}).get("mode"),
+        "pixel_restore_enabled": bool((payload.get("face_lock") or {}).get("restore_original_pixels", False)),
         "face_lock_skip_reason": identity.get("face_lock_skip_reason"),
         "diagnostic_mask_available": bool(mask_bytes),
         "diagnostic_mask_error": diagnostic.get("mask_error"),
@@ -2234,41 +2254,52 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
         identity_match = payload.get("identity_match") or {}
         face_lock_result = billing.get("face_lock_result")
         if face_lock and not billing.get("face_lock_attempted"):
-            raw_images = payload.get("images") or []
-            if not raw_images:
-                raise RuntimeError("В задании отсутствует оригинал для восстановления защищённого лица.")
-            source_bytes = base64.b64decode(raw_images[0]["data"], validate=True)
-            source_pose = face_lock.get("source_pose") or identity_match.get("source_pose")
-            if source_pose:
-                composited, face_lock_result = restore_original_face_aligned(
-                    source_bytes,
-                    image_bytes,
-                    face_lock.get("face_bbox"),
-                    bool(face_lock.get("green_screen")),
-                    source_pose,
-                )
+            if not bool(face_lock.get("restore_original_pixels", True)):
+                # CLOSE_GUIDED: OpenAI received the protected face mask, but a
+                # post-generation pixel paste is deliberately skipped because
+                # the expression differs slightly and could create a hard seam.
+                face_lock_result = {
+                    "applied": False,
+                    "mask_sent_to_openai": True,
+                    "method": "protected_mask_only",
+                    "reason": "OpenAI получил маску защищённого лица; точечная подстановка исходных пикселей отключена, чтобы сохранить естественный переход при небольшом отличии выражения.",
+                }
             else:
-                # Backward compatibility for already-created legacy jobs.
-                composited = restore_original_face(
-                    source_bytes,
-                    image_bytes,
-                    face_lock.get("face_bbox"),
-                    bool(face_lock.get("green_screen")),
-                )
-                face_lock_result = {"applied": True, "method": "legacy_bbox_composite"}
+                raw_images = payload.get("images") or []
+                if not raw_images:
+                    raise RuntimeError("В задании отсутствует оригинал для восстановления защищённого лица.")
+                source_bytes = base64.b64decode(raw_images[0]["data"], validate=True)
+                source_pose = face_lock.get("source_pose") or identity_match.get("source_pose")
+                if source_pose:
+                    composited, face_lock_result = restore_original_face_aligned(
+                        source_bytes,
+                        image_bytes,
+                        face_lock.get("face_bbox"),
+                        bool(face_lock.get("green_screen")),
+                        source_pose,
+                    )
+                else:
+                    # Backward compatibility for already-created legacy jobs.
+                    composited = restore_original_face(
+                        source_bytes,
+                        image_bytes,
+                        face_lock.get("face_bbox"),
+                        bool(face_lock.get("green_screen")),
+                    )
+                    face_lock_result = {"applied": True, "method": "legacy_bbox_composite"}
 
-            # A failed geometric alignment is a review warning, not a reason to
-            # strand a paid image in FINALIZING or send another provider call.
-            if face_lock_result.get("applied"):
-                temp_face_path = raw_path + ".face.tmp"
-                with open(temp_face_path, "wb") as handle:
-                    handle.write(composited)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(temp_face_path, raw_path)
-                image_bytes = composited
-                output_mime = "image/png"
-                row.output_mime = output_mime
+                # A failed geometric alignment is a review warning, not a reason to
+                # strand a paid image in FINALIZING or send another provider call.
+                if face_lock_result.get("applied"):
+                    temp_face_path = raw_path + ".face.tmp"
+                    with open(temp_face_path, "wb") as handle:
+                        handle.write(composited)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(temp_face_path, raw_path)
+                    image_bytes = composited
+                    output_mime = "image/png"
+                    row.output_mime = output_mime
             billing["face_lock_attempted"] = True
             billing["face_lock_composited"] = bool(face_lock_result.get("applied"))
             billing["face_lock_result"] = face_lock_result
@@ -2307,8 +2338,10 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
                 public_identity["face_lock_result"] = face_lock_result
                 if face_lock_result.get("applied"):
                     public_identity["message"] = (public_identity.get("message") or "") + " Пиксели исходной области лица совмещены с результатом по ключевым точкам."
+                elif face_lock_result.get("mask_sent_to_openai"):
+                    public_identity["message"] = (public_identity.get("message") or "") + " Защитная маска лица использовалась при редактировании; повторная подстановка исходных пикселей не выполнялась."
                 else:
-                    public_identity["message"] = (public_identity.get("message") or "") + " Маска использовалась при генерации, но точечное наложение оригинала пропущено, чтобы избежать эффекта наклейки: " + str(face_lock_result.get("reason") or "совмещение не прошло контроль")
+                    public_identity["message"] = (public_identity.get("message") or "") + " Защитная маска использовалась при генерации, но точечное наложение оригинала пропущено, чтобы избежать эффекта наклейки: " + str(face_lock_result.get("reason") or "совмещение не прошло контроль")
             output_info["identity_match"] = public_identity
         diagnostic_info = None
         if (payload.get("face_diagnostics") or {}).get("enabled"):
@@ -3100,7 +3133,7 @@ def _series_status_payload(db: Session, batch_row: GPTImageBatch) -> dict:
         if isinstance(identity_match, dict):
             identity_match = {
                 key: identity_match.get(key)
-                for key in ("source_index", "source_name", "match_class", "face_lock", "deltas", "score", "message", "face_lock_result")
+                for key in ("source_index", "source_name", "match_class", "face_lock", "face_mask_sent", "pixel_restore_enabled", "face_lock_skip_reason", "deltas", "score", "message", "face_lock_result")
                 if key in identity_match
             }
         else:
@@ -3205,7 +3238,7 @@ async def gpt_image_job_status(
     if isinstance(identity_match, dict):
         identity_match = {
             key: identity_match.get(key)
-            for key in ("source_index", "source_name", "match_class", "face_lock", "deltas", "score", "message", "face_lock_result")
+            for key in ("source_index", "source_name", "match_class", "face_lock", "face_mask_sent", "pixel_restore_enabled", "face_lock_skip_reason", "deltas", "score", "message", "face_lock_result")
             if key in identity_match
         }
     else:
