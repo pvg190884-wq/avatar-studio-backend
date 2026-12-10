@@ -59,6 +59,7 @@ from routers.create_studio_face_lock import (
     restore_original_face,
     restore_original_face_aligned,
     restore_original_face_features_aligned,
+    build_regional_feature_restore_candidate,
 )
 from routers.create_studio_pose_matching import (
     PoseMatchingError,
@@ -2113,6 +2114,7 @@ def _save_face_diagnostic_bundle(
     final_delivered_mime: str | None,
     face_lock_result: dict | None,
     billing: dict,
+    regional_candidate_bytes: bytes | None = None,
 ) -> dict:
     """Save private intermediate artifacts for one explicitly opted-in job."""
     from PIL import Image, ImageOps
@@ -2151,6 +2153,10 @@ def _save_face_diagnostic_bundle(
         "07-after-face-lock.png": after_face_lock_bytes,
         f"08-final-delivered{_diagnostic_extension(final_delivered_mime)}": final_delivered_bytes,
     })
+    if regional_candidate_bytes:
+        # Experimental candidate is intentionally separate from the delivered
+        # file. A reviewer can compare it without risking the accepted result.
+        artifacts["09-regional-feature-restore-candidate.png"] = regional_candidate_bytes
 
     mask_b64 = (
         (payload.get("face_lock") or {}).get("mask_png_b64")
@@ -2211,12 +2217,14 @@ def _save_face_diagnostic_bundle(
         "diagnostic_mask_available": bool(mask_bytes),
         "diagnostic_mask_error": diagnostic.get("mask_error"),
         "face_lock_result": face_lock_result,
+        "regional_feature_candidate": (face_lock_result or {}).get("regional_candidate"),
+        "regional_candidate_is_delivered": False,
         "usage": {
             key: billing.get(key)
             for key in ("provider_cost_usd", "image_input_tokens", "text_input_tokens", "image_output_tokens")
         },
         "artifacts": list(artifacts.keys()),
-        "note": "Архив содержит персональные фотографии для диагностики; доступен только владельцу задания и автоматически удаляется по истечении срока хранения.",
+        "note": "Архив содержит персональные фотографии для диагностики; доступен только владельцу задания и автоматически удаляется по истечении срока хранения. Региональный кандидат, если создан, не является доставленным результатом.",
     }
     manifest_path = os.path.join(bundle_dir, "manifest.json")
     with open(manifest_path + ".tmp", "w", encoding="utf-8") as handle:
@@ -2264,6 +2272,7 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
         face_lock = payload.get("face_lock") or None
         identity_match = payload.get("identity_match") or {}
         face_lock_result = billing.get("face_lock_result")
+        regional_candidate_bytes = None
         if face_lock and not billing.get("face_lock_attempted"):
             raw_images = payload.get("images") or []
             if not raw_images:
@@ -2306,6 +2315,25 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
                     bool(face_lock.get("green_screen")),
                 )
                 face_lock_result = {"applied": True, "method": "legacy_bbox_composite"}
+
+            # Optional, diagnostics-only regional candidate. It is never
+            # promoted to the delivered image automatically, so a good current
+            # result cannot be damaged by an experimental local warp. It runs
+            # only after the standard restore skipped and only when the user
+            # explicitly enabled FaceLock diagnostics for this job.
+            diagnostics_enabled = bool((payload.get("face_diagnostics") or {}).get("enabled"))
+            if (
+                diagnostics_enabled
+                and bool(face_lock.get("restore_face_features"))
+                and not bool(face_lock_result.get("applied"))
+            ):
+                regional_candidate_bytes, regional_candidate_info = build_regional_feature_restore_candidate(
+                    source_bytes,
+                    provider_image_bytes,
+                    source_pose or {},
+                    max_expression_delta=0.22,
+                )
+                face_lock_result["regional_candidate"] = regional_candidate_info
 
             # A failed geometric alignment is recorded without retrying OpenAI.
             if face_lock_result.get("applied"):
@@ -2379,6 +2407,7 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
                     final_delivered_mime=output_mime,
                     face_lock_result=face_lock_result,
                     billing=billing,
+                    regional_candidate_bytes=regional_candidate_bytes,
                 )
             except Exception as diagnostic_exc:
                 # Diagnostics are strictly observational: failure must never
