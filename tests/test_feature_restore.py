@@ -1,0 +1,123 @@
+import io
+import sys
+import types
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from routers.create_studio_face_lock import restore_original_face_features_aligned
+from routers.create_studio_pose_matching import choose_best_source
+
+
+OVAL_IDS = (
+    "10", "338", "297", "332", "284", "251", "389", "356", "454",
+    "323", "361", "288", "397", "365", "379", "378", "400", "377",
+    "152", "148", "176", "149", "150", "136", "172", "58", "132",
+    "93", "234", "127", "162", "21", "54", "103", "67", "109",
+)
+STABLE = ("10", "33", "133", "263", "362", "1", "152", "234", "454")
+
+
+def _image_bytes(colour):
+    image = Image.new("RGB", (512, 768), colour)
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((176, 150, 336, 370), fill=(210, 160, 130))
+    draw.ellipse((210, 220, 238, 235), fill=(30, 25, 20))
+    draw.ellipse((274, 220, 302, 235), fill=(30, 25, 20))
+    draw.line((245, 285, 267, 285), fill=(120, 70, 60), width=4)
+    draw.arc((220, 300, 292, 340), 0, 180, fill=(120, 35, 40), width=4)
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _profile(dx=0.0, dy=0.0, yaw=0.0, expression=0.20):
+    pts = {}
+    # Full oval with a stable clockwise order around the inner face.
+    import math
+    cx, cy, rx, ry = 256.0 + dx, 260.0 + dy, 80.0, 110.0
+    for i, key in enumerate(OVAL_IDS):
+        angle = -math.pi / 2 + (2 * math.pi * i / len(OVAL_IDS))
+        pts[key] = [(cx + rx * math.cos(angle)) / 512.0, (cy + ry * math.sin(angle)) / 768.0]
+    pts.update({
+        "10": [(cx) / 512, (cy - 95) / 768],
+        "33": [(cx - 36) / 512, (cy - 30) / 768],
+        "133": [(cx - 20) / 512, (cy - 30) / 768],
+        "263": [(cx + 36) / 512, (cy - 30) / 768],
+        "362": [(cx + 20) / 512, (cy - 30) / 768],
+        "1": [(cx) / 512, (cy + 5) / 768],
+        "152": [(cx) / 512, (cy + 95) / 768],
+        "234": [(cx - 78) / 512, (cy + 5) / 768],
+        "454": [(cx + 78) / 512, (cy + 5) / 768],
+    })
+    return {
+        "yaw_deg": yaw,
+        "pitch_deg": 0.0,
+        "roll_deg": 0.0,
+        "expression_index": expression,
+        "face_width_px": 160,
+        "face_height_px": 220,
+        "keypoints": pts,
+    }
+
+
+class FeatureRestoreTests(unittest.TestCase):
+    def _run_with_profile(self, output_profile, expression=0.20):
+        from routers import create_studio_pose_matching as pose_module
+        source_pose = _profile(dx=0, dy=0, yaw=0, expression=expression)
+        source_pose["face_bbox"] = [176, 150, 160, 220]
+        source_pose["image_width"] = 512
+        source_pose["image_height"] = 768
+        with patch.object(pose_module, "analyse_face_pose", lambda _data: output_profile):
+            return restore_original_face_features_aligned(
+                _image_bytes((90, 130, 170)),
+                _image_bytes((30, 40, 55)),
+                source_pose,
+            )
+
+    def test_feature_blend_applies_when_pose_and_expression_are_close(self):
+        output_profile = _profile(dx=5, dy=-3, yaw=2.0, expression=0.21)
+        result, metadata = self._run_with_profile(output_profile, expression=0.20)
+        self.assertTrue(metadata["applied"], metadata)
+        self.assertEqual(metadata["method"], "mediapipe_inner_face_landmark_blend")
+        self.assertIn("alignment", metadata)
+        self.assertNotEqual(result, _image_bytes((30, 40, 55)))
+
+    def test_skips_when_generated_head_pose_is_too_different(self):
+        output_profile = _profile(dx=5, dy=-3, yaw=18.0, expression=0.21)
+        result, metadata = self._run_with_profile(output_profile, expression=0.20)
+        self.assertFalse(metadata["applied"])
+        self.assertIn("положение головы", metadata["reason"].lower())
+
+    def test_skips_when_expression_is_too_different(self):
+        output_profile = _profile(dx=5, dy=-3, yaw=2.0, expression=0.55)
+        result, metadata = self._run_with_profile(output_profile, expression=0.20)
+        self.assertFalse(metadata["applied"])
+        self.assertIn("выражение", metadata["reason"].lower())
+
+    def test_close_pose_enables_feature_restore_without_full_pixel_lock(self):
+        source = _profile(yaw=0.0, expression=0.28)
+        source.update({"pitch_deg": 0.0, "roll_deg": 0.0, "gaze_y": 0.0, "orientation_confidence": "high", "quality_score": 0.9})
+        target = _profile(yaw=7.0, expression=0.43)
+        target.update({"pitch_deg": 3.0, "roll_deg": 1.8, "gaze_y": 0.05, "quality_score": 1.0})
+        selected = choose_best_source([source], target)
+        self.assertEqual(selected["match_class"], "CLOSE_GUIDED")
+        self.assertTrue(selected["face_mask"])
+        self.assertFalse(selected["pixel_restore"])
+        self.assertTrue(selected["feature_restore"])
+
+    def test_close_pose_with_large_expression_delta_skips_feature_restore(self):
+        source = _profile(yaw=0.0, expression=0.20)
+        source.update({"pitch_deg": 0.0, "roll_deg": 0.0, "gaze_y": 0.0, "orientation_confidence": "high", "quality_score": 0.9})
+        target = _profile(yaw=7.0, expression=0.48)
+        target.update({"pitch_deg": 3.0, "roll_deg": 1.8, "gaze_y": 0.05, "quality_score": 1.0})
+        selected = choose_best_source([source], target)
+        self.assertEqual(selected["match_class"], "CLOSE_GUIDED")
+        self.assertTrue(selected["face_mask"])
+        self.assertFalse(selected["feature_restore"])
+
+
+if __name__ == "__main__":
+    unittest.main()
