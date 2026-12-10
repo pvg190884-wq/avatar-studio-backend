@@ -67,6 +67,7 @@ from routers.create_studio_pose_matching import (
     analyse_face_poses,
     choose_best_source,
     normalize_face_reference_bytes,
+    verify_normalized_face_references,
 )
 from routers.runpod_avatar import UNLIMITED_USER_IDS
 
@@ -133,7 +134,11 @@ FACE_MASKED_EDIT_INSTRUCTIONS = """
 
 
 FACE_POSE_ADAPTIVE_PROMPT = """
-ПОДБОР ЛИЧНОСТИ И РАКУРСА. Первое изображение — лучший реальный оригинал этого человека, автоматически выбранный под ракурс конкретного шаблона. Второе изображение, если присутствует, — программный контактный лист остальных настоящих фотографий того же человека; используй его только как дополнительное подтверждение внешности, не усредняй разные кадры и не подменяй первое изображение. Последнее изображение — только ориентир для позы, направления головы и взгляда, одежды, реквизита, композиции, света и окружения; никогда не копируй оттуда лицо. Для этого шаблона нет достаточно близкого совпадения для хирургического пиксельного сохранения: не наклеивай фронтальное лицо на повернутую голову и не деформируй его сильным растягиванием. Естественно адаптируй ракурс в пределах, поддерживаемых реальными исходниками, сохраняя узнаваемые индивидуальные черты: форму обеих бровей, глаз и век, нос, губы, овал, уши, линию волос, возраст, микротекстуру кожи, асимметрию и отметины. Не усредняй лицо, не улучшай и не ретушируй его. Если точный угол не поддержан исходниками, предпочти наиболее узнаваемое естественное положение головы, а не точное копирование позы ценой изменения личности.
+ПОДБОР ЛИЧНОСТИ И РАКУРСА. Первое изображение — лучший реальный оригинал этого человека, автоматически выбранный под ракурс конкретного шаблона. Второе изображение, если присутствует, — программный контактный лист остальных настоящих фотографий того же человека; используй его только для подтверждения личности и видимых ракурсов, не усредняй разные кадры и не подменяй первое изображение. Последнее изображение — референс конкретной сцены: повтори направление поворота головы, наклон, положение подбородка и направление взгляда, которые показаны именно в этой сцене. НЕ выпрямляй голову автоматически, НЕ разворачивай глаза и лицо прямо в камеру, если персонаж в шаблоне смотрит в сторону или вверх. Не приклеивай фронтальное лицо к повернутой голове и не деформируй лицо растяжением. Сохраняй индивидуальные черты оригинала — форму обеих бровей, глаз и век, нос, губы, овал, уши, линию волос, возраст, микротекстуру кожи, естественную асимметрию и отметины. Если точный угол шаблона не поддержан исходниками, выбери ближайший естественный ракурс без искусственного выпрямления и без изменения пропорций головы.
+""".strip()
+
+FACE_TEMPLATE_HEAD_POSE_PROMPT = """
+СОХРАНЕНИЕ РАКУРСА КОНКРЕТНОГО ШАБЛОНА. Голова, шея и плечи должны образовывать естественную позу, показанную в последнем изображении сцены. Сохрани видимый поворот головы влево/вправо, наклон к плечу, поднятие или опускание подбородка и направление взгляда. Не превращай полуоборот или взгляд вверх во фронтальный портрет. Не разворачивай лицо отдельно от черепа и не оставляй шею/плечи в одном направлении при лице, смотрящем в другом. Не меняй позу ради упрощения распознавания. Если исходный ракурс не позволяет точно воспроизвести сцену, используй ближайший естественный поворот, сохраняя узнаваемую геометрию головы.
 """.strip()
 
 FACE_GEOMETRY_PRESERVATION_PROMPT = """
@@ -141,11 +146,11 @@ FACE_GEOMETRY_PRESERVATION_PROMPT = """
 """.strip()
 
 FACE_HAIR_HEADWEAR_INTEGRATION_PROMPT = """
-ЕСТЕСТВЕННОЕ СОЕДИНЕНИЕ ВОЛОС И ГОЛОВНОГО УБОРА. Если шапка, кепка или капюшон есть в сцене, они должны физически сидеть по объёму и наклону головы, с правильными перекрытиями и контактными тенями; не парить и не проваливаться в голову. Волосы выходят только из-под открытых краёв и никогда сквозь ткань или макушку. Сохраняй линию роста, цвет, кудри, косички и хвостики; не сплющивай причёску ради шапки. Если головного убора нет, не добавляй его. Голова, волосы, уши и шея должны выглядеть частью одного снимка.
+ЕСТЕСТВЕННОЕ СОЕДИНЕНИЕ ВОЛОС И ГОЛОВНОГО УБОРА. Если в шаблоне есть шапка, кепка, берет или капюшон, подгони его под фактическую форму и размер головы ребёнка, а не увеличивай голову под головной убор. Головной убор должен быть детского размера: ширина лишь немного больше объёма головы вместе с волосами, макушка пропорциональна черепу, без чрезмерно высокой или широкой «надутой» формы. Нижний край естественно прилегает ко лбу по линии волос; не оставляй воздушный зазор и не опускай край на глаза. Ткань находится поверх волос в местах перекрытия, создаёт мягкую контактную тень и слегка сжимает волосы под краем. Волосы выходят только из-под открытых боковых и заднего краёв; никогда не прорастают сквозь вязку, ткань, помпон или верх макушки. Сохраняй исходный цвет, текстуру, кудри, косички, хвостики и пробор; не выдумывай новые пряди, не обрезай волосы резко и не прячь всю причёску ради шапки. Если головного убора нет в сцене, не добавляй его. Голова, головной убор, волосы, уши и шея должны выглядеть частью одного физически правдоподобного снимка.
 """.strip()
 
 FACE_HEAD_BODY_NATURALNESS_PROMPT = """
-ЕСТЕСТВЕННОЕ ПОЛОЖЕНИЕ ГОЛОВЫ ОТНОСИТЕЛЬНО ТЕЛА. Голова должна выглядеть естественной частью одного реального снимка, а не отдельным фронтальным портретом, приклеенным к телу. Сохраняй правдоподобный объём черепа, естественную ширину и высоту головы, форму затылка, лба и щёк. Согласуй поворот и наклон головы с шеей, плечами, линией взгляда и перспективой камеры. Не вытягивай, не сжимай, не уплощай и не увеличивай голову ради композиции; не выпрямляй естественный наклон и не разворачивай лицо фронтально, если этого не поддерживает исходный ракурс. Шея должна естественно соединяться с нижней частью головы и плечами, без узкого перешейка, обрыва, двойного контура или эффекта парящей головы. Сохраняй естественную асимметрию и детские пропорции. Если точная поза шаблона приводит к неестественной геометрии, предпочти небольшую адаптацию позы или кадрирования вместо деформации головы.
+ЕСТЕСТВЕННОЕ ПОЛОЖЕНИЕ ГОЛОВЫ ОТНОСИТЕЛЬНО ТЕЛА. Голова должна выглядеть естественной частью одного реального снимка, а не отдельным фронтальным портретом, приклеенным к телу. Сохраняй правдоподобный трёхмерный объём черепа, исходное соотношение ширины и высоты головы, объём лба и щёк, затылок, челюсть и подбородок. Не вытягивай, не сжимай, не уплощай и не увеличивай голову ради композиции; не меняй расстояния между глазами, носом, ртом и подбородком. Поворот и наклон головы должны согласовываться с шеей, плечами, линией взгляда и перспективой камеры. Не разворачивай лицо фронтально, когда сцена показывает полуоборот или профиль. Шея естественно соединяется с нижней частью головы и плечами, без узкого перешейка, обрыва, двойного контура или эффекта парящей головы. Сохраняй детские пропорции, естественную асимметрию и реальную текстуру кожи. Если поза шаблона конфликтует с исходными ракурсами, предпочти небольшую адаптацию позы или кадрирования вместо деформации головы.
 """.strip()
 
 FACE_SCENE_NO_DETECTION_PROMPT = """
@@ -1502,31 +1507,109 @@ async def enqueue_direct_gpt_image_series(
     source_profiles = profiles[:len(sources)]
     scene_profiles = profiles[len(sources):]
 
-    # Physically rotate identity references before contact-sheet creation,
-    # mask generation, diagnostics and the paid Images API call. EXIF-only
-    # transposition is insufficient for files whose pixels are already sideways.
+    # Apply selected raster rotations for all source photos first. Then run one
+    # shared FaceMesh/Pose post-check over the exact encoded bytes that will be
+    # used in the contact sheet and sent to OpenAI.
+    source_orientation_audit = [None] * len(sources)
+    normalized_records = []
     try:
         for source_index, (source, profile) in enumerate(zip(sources, source_profiles)):
+            original_name = source.get("name") or f"reference-{source_index + 1}.jpg"
             if not profile:
+                normalized_records.append(None)
+                source_orientation_audit[source_index] = {
+                    "source_index_1based": source_index + 1,
+                    "source_name": original_name,
+                    "status": "face_not_detected",
+                    "rotation_ccw": None,
+                    "reason": "Лицо не обнаружено на этом исходнике.",
+                }
                 continue
             rotation_ccw = int(profile.get("orientation_rotation_ccw", 0) or 0)
             normalized_bytes, changed = normalize_face_reference_bytes(source["data"], rotation_ccw)
+            normalized_records.append({
+                "source_index": source_index,
+                "source_name": original_name,
+                "rotation_ccw": rotation_ccw,
+                "data": normalized_bytes,
+                "changed": bool(changed),
+                "candidate_profile": profile,
+            })
+
+        verification_records = [item for item in normalized_records if item is not None]
+        verifications = await asyncio.to_thread(
+            verify_normalized_face_references,
+            [item["data"] for item in verification_records],
+            [bool(item["rotation_ccw"]) for item in verification_records],
+        )
+        verification_by_source = {
+            item["source_index"]: verification
+            for item, verification in zip(verification_records, verifications)
+        }
+
+        for source_index, (source, candidate_profile) in enumerate(zip(sources, source_profiles)):
             original_name = source.get("name") or f"reference-{source_index + 1}.jpg"
-            profile["original_source_name"] = original_name
-            if changed:
-                source["data"] = normalized_bytes
-                source["mime"] = "image/jpeg"
-                source["original_name"] = original_name
-                source["name"] = f"{os.path.splitext(original_name)[0]}-upright.jpg"
-                profile["normalized_source_name"] = source["name"]
-                profile["orientation_applied_to_upload"] = True
-            else:
-                profile["normalized_source_name"] = original_name
-                profile["orientation_applied_to_upload"] = False
+            if not candidate_profile:
+                continue
+            record = normalized_records[source_index]
+            verification = verification_by_source.get(source_index) or {}
+            audit_item = {
+                "source_index_1based": source_index + 1,
+                "source_name": original_name,
+                "rotation_ccw": int(record["rotation_ccw"]),
+                "normalization_changed_bytes": bool(record["changed"]),
+                "verified": bool(verification.get("verified")),
+                "verification_confidence": verification.get("confidence"),
+                "reason": verification.get("reason"),
+                "body_metrics": verification.get("body_metrics"),
+                "face_metrics": verification.get("face_metrics"),
+            }
+            source_orientation_audit[source_index] = audit_item
+            if not verification.get("verified") or not verification.get("profile"):
+                source_profiles[source_index] = None
+                source["orientation_rejected"] = True
+                source["orientation_rejection_reason"] = verification.get("reason") or "Постпроверка JPEG не пройдена."
+                continue
+
+            orientation_fields = {
+                key: candidate_profile.get(key)
+                for key in (
+                    "orientation_rotation_ccw", "orientation_normalized", "orientation_score_gain",
+                    "orientation_opposite_candidate_score", "orientation_opposite_ambiguous",
+                )
+            }
+            verified_profile = dict(verification["profile"])
+            verified_profile.update(orientation_fields)
+            verified_profile.update({
+                "orientation_confidence": verification.get("confidence") or "low",
+                "orientation_verified_by_body": verification.get("body_metrics", {}).get("body_upright") is True,
+                "orientation_validation": {
+                    "verified": True,
+                    "confidence": verification.get("confidence"),
+                    "reason": verification.get("reason"),
+                    "body_metrics": verification.get("body_metrics"),
+                },
+                "original_source_name": original_name,
+                "orientation_applied_to_upload": bool(record["changed"]),
+            })
+            source_profiles[source_index] = verified_profile
+            source["data"] = record["data"]
+            source["mime"] = "image/jpeg" if record["changed"] else source.get("mime", "image/jpeg")
+            source["original_name"] = original_name
+            source["name"] = (
+                f"{os.path.splitext(original_name)[0]}-upright.jpg"
+                if record["changed"] else original_name
+            )
+            verified_profile["normalized_source_name"] = source["name"]
+        source_orientation_audit = [item for item in source_orientation_audit if item is not None]
     except PoseMatchingError as exc:
         raise HTTPException(status_code=422, detail=f"Не удалось исправить ориентацию исходника: {exc} OpenAI не вызывался.")
     if not any(profile and int(profile.get("face_width_px", 0)) >= 64 for profile in source_profiles):
-        raise HTTPException(status_code=422, detail="Не удалось обнаружить лицо ни на одном исходном фото. Проверьте ориентацию и размер лиц; OpenAI не вызывался.")
+        reasons = [item.get("reason") for item in source_orientation_audit if item.get("reason")]
+        detail = " Ни один исходник не прошёл независимую проверку вертикальной ориентации; поверните фотографии вручную и загрузите снова."
+        if reasons:
+            detail += " Причина: " + "; ".join(reasons[:2])
+        raise HTTPException(status_code=422, detail="Не удалось безопасно подтвердить ориентацию ни одного исходника." + detail + " OpenAI не вызывался.")
 
     try:
         specs = [spec if isinstance(spec, dict) else None for spec in specs]
@@ -1636,6 +1719,8 @@ async def enqueue_direct_gpt_image_series(
                 prompt += "\n\n" + identity_prompt
             if face_lock_payload:
                 prompt += "\n\n" + FACE_MASKED_EDIT_INSTRUCTIONS
+            else:
+                prompt += "\n\n" + FACE_TEMPLATE_HEAD_POSE_PROMPT
             prompt += "\n\n" + FACE_GEOMETRY_PRESERVATION_PROMPT
             prompt += "\n\n" + FACE_HEAD_BODY_NATURALNESS_PROMPT
             prompt += "\n\n" + FACE_HAIR_HEADWEAR_INTEGRATION_PROMPT
@@ -1663,12 +1748,16 @@ async def enqueue_direct_gpt_image_series(
                 "orientation_rotation_ccw": int(identity_match.get("source_pose", {}).get("orientation_rotation_ccw", 0) or 0),
                 "orientation_confidence": identity_match.get("source_pose", {}).get("orientation_confidence"),
                 "orientation_normalized": bool(identity_match.get("source_pose", {}).get("orientation_normalized")),
+                "orientation_validation": identity_match.get("source_pose", {}).get("orientation_validation"),
                 "message": identity_match["message"],
             }
             identity_payload = {
                 **public_identity,
                 "source_pose": identity_match.get("source_pose"),
                 "target_pose": identity_match.get("target_pose"),
+                "reference_orientation_audit": source_orientation_audit,
+                "head_pose_prompt_version": "template-pose-preserve-v1",
+                "headwear_prompt_version": "natural-headwear-fit-v2",
             }
             tasks.append({
                 "task_id": task_id,
@@ -2228,6 +2317,9 @@ def _save_face_diagnostic_bundle(
         "pose_deltas": identity.get("deltas"),
         "source_pose": identity.get("source_pose"),
         "target_pose": identity.get("target_pose"),
+        "reference_orientation_audit": identity.get("reference_orientation_audit"),
+        "head_pose_prompt_version": identity.get("head_pose_prompt_version"),
+        "headwear_prompt_version": identity.get("headwear_prompt_version"),
         "face_lock_sent_to_openai": bool((payload.get("face_lock") or {}).get("mask_png_b64")),
         "face_mask_mode": (payload.get("face_lock") or {}).get("mode"),
         "pixel_restore_enabled": bool((payload.get("face_lock") or {}).get("restore_original_pixels", False)),
