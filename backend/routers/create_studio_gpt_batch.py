@@ -1557,6 +1557,7 @@ async def enqueue_direct_gpt_image_series(
                             # mark that exact pixel preservation is unavailable.
                             identity_match["face_lock"] = False
                             identity_match["match_class"] = "CLOSE_GUIDED"
+                            identity_match["face_lock_skip_reason"] = f"Маска FaceLock не построена: {exc}"
                             identity_match["message"] = (
                                 f"Выбрано исходное фото №{selected_index + 1}, но маска точного сохранения не построена ({exc}). "
                                 "Генерация продолжится по лучшему реальному ракурсу; сходство нужно проверить."
@@ -1608,6 +1609,7 @@ async def enqueue_direct_gpt_image_series(
                 "normalized_source_name": selected_source["name"],
                 "match_class": identity_match["match_class"],
                 "face_lock": bool(face_lock_payload),
+                "face_lock_skip_reason": identity_match.get("face_lock_skip_reason"),
                 "deltas": identity_match.get("deltas"),
                 "score": identity_match.get("score"),
                 "orientation_rotation_ccw": int(identity_match.get("source_pose", {}).get("orientation_rotation_ccw", 0) or 0),
@@ -2174,6 +2176,7 @@ def _save_face_diagnostic_bundle(
         "source_pose": identity.get("source_pose"),
         "target_pose": identity.get("target_pose"),
         "face_lock_sent_to_openai": bool((payload.get("face_lock") or {}).get("mask_png_b64")),
+        "face_lock_skip_reason": identity.get("face_lock_skip_reason"),
         "diagnostic_mask_available": bool(mask_bytes),
         "diagnostic_mask_error": diagnostic.get("mask_error"),
         "face_lock_result": face_lock_result,
