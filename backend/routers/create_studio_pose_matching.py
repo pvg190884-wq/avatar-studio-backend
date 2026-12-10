@@ -892,6 +892,42 @@ def _requires_pose_transfer(deltas: dict[str, float | None] | None) -> bool:
     )
 
 
+# Pose routing is based on the template's absolute yaw, while source selection
+# remains based on the relative distance between each real source and template.
+# These are conservative routing bands, not biometric identity thresholds.
+FRONTAL_MODE_MAX_ABS_YAW_DEG = 12.0
+PROFILE_MODE_MIN_ABS_YAW_DEG = 45.0
+PROFILE_SOURCE_MIN_ABS_YAW_DEG = 35.0
+
+
+def _signed_angle_degrees(value: float | None) -> float | None:
+    if value is None:
+        return None
+    return ((float(value) + 180.0) % 360.0) - 180.0
+
+
+def classify_pose_mode(target_profile: dict[str, Any] | None) -> str:
+    """Classify the target scene as FRONTAL, HALF_TURN, PROFILE or UNKNOWN."""
+    if not target_profile:
+        return "UNKNOWN"
+    yaw = _signed_angle_degrees(target_profile.get("yaw_deg"))
+    if yaw is None:
+        return "UNKNOWN"
+    magnitude = abs(yaw)
+    if magnitude <= FRONTAL_MODE_MAX_ABS_YAW_DEG:
+        return "FRONTAL"
+    if magnitude >= PROFILE_MODE_MIN_ABS_YAW_DEG:
+        return "PROFILE"
+    return "HALF_TURN"
+
+
+def _profile_yaw_abs(profile: dict[str, Any] | None) -> float | None:
+    if not profile:
+        return None
+    yaw = _signed_angle_degrees(profile.get("yaw_deg"))
+    return abs(yaw) if yaw is not None else None
+
+
 def _candidate_cost(profile: dict[str, Any], target: dict[str, Any], preferred: bool) -> tuple[float, dict[str, float | None]]:
     deltas = _pose_deltas(profile, target)
     cost = (
@@ -948,6 +984,9 @@ def choose_best_source(
             "face_lock_skip_reason": "На шаблоне не удалось надёжно измерить лицо; защитная маска и точечная фиксация отключены.",
             "pose_transfer_required": False,
             "pose_transfer_reason": None,
+            "pose_mode": "UNKNOWN",
+            "pose_mode_warning": "Не удалось надёжно измерить ракурс лица на шаблоне; режим выбран консервативно.",
+            "profile_reference_available": False,
             "score": None,
             "message": (
                 f"Автоподбор: выбрано исходное фото №{selected_index + 1}. "
@@ -960,6 +999,7 @@ def choose_best_source(
         cost, deltas = _candidate_cost(profile, target_profile, index == preferred_source_index)
         ranked.append((cost, index, profile, deltas))
     cost, selected_index, selected_profile, deltas = min(ranked, key=lambda item: item[0])
+    pose_mode = classify_pose_mode(target_profile)
     pose_transfer_required = _requires_pose_transfer(deltas)
     pose_transfer_reason = (
         "Ракурс шаблона отличается от выбранного оригинала; жёсткая маска зафиксировала бы фронтальное положение головы. "
@@ -1068,6 +1108,172 @@ def choose_best_source(
         else:
             face_lock_skip_reason = "Геометрия головы/выражение заметно отличаются от шаблона; точечная фиксация небезопасна."
             message = f"Автоподбор: выбрано лучшее доступное фото №{selected_index + 1}, но ракурс заметно отличается от шаблона. Генерация продолжится; хирургическое сохранение лица не гарантируется."
+    # The previous one-size-fits-all transfer gate could disable the face mask
+    # for a slightly different *frontal* template. Route by the target scene
+    # first, then decide whether the selected real source is close enough to lock.
+    source_yaw_abs = _profile_yaw_abs(selected_profile)
+    target_yaw_abs = _profile_yaw_abs(target_profile)
+    yaw_delta_value = deltas.get("yaw_deg")
+    pitch_delta_value = deltas.get("pitch_deg")
+    roll_delta_value = deltas.get("roll_deg")
+    expression_delta_value = float(deltas.get("expression") or 0.0)
+
+    profile_reference_available = False
+    if pose_mode == "PROFILE" and target_yaw_abs is not None:
+        for _source_index, _source_profile in valid:
+            candidate_yaw_abs = _profile_yaw_abs(_source_profile)
+            candidate_delta = _angle_delta(_source_profile.get("yaw_deg"), target_profile.get("yaw_deg"))
+            if (
+                candidate_yaw_abs is not None
+                and candidate_yaw_abs >= PROFILE_SOURCE_MIN_ABS_YAW_DEG
+                and candidate_delta is not None
+                and candidate_delta <= 22.0
+            ):
+                profile_reference_available = True
+                break
+
+    pose_mode_warning = None
+    if pose_mode == "FRONTAL":
+        # For a frontal scene, preserve the original face instead of invoking
+        # 3-D reconstruction merely because a noisy relative angle crossed 8°.
+        frontal_source_safe = (
+            orientation_safe
+            and source_yaw_abs is not None
+            and source_yaw_abs <= 20.0
+            and bool(close)
+        )
+        pose_transfer_required = False
+        pose_transfer_reason = None
+        if frontal_source_safe:
+            match_class = "PIXEL_LOCK" if surgical else "CLOSE_GUIDED"
+            face_lock = bool(surgical)
+            face_mask = True
+            pixel_restore = bool(surgical)
+            feature_restore = bool(
+                float(yaw_delta_value) <= 9.0
+                and float(pitch_delta_value) <= 8.0
+                and float(roll_delta_value) <= 6.0
+                and expression_delta_value <= 0.20
+            )
+            face_lock_skip_reason = (
+                None if surgical else
+                "Фронтальный режим: защитная маска сохраняет исходную геометрию; пиксельная подстановка не включена, чтобы избежать эффекта наклейки."
+            )
+            message = (
+                f"Режим ФРОНТ: выбрано исходное фото №{selected_index + 1}. "
+                "Приоритет — точное сходство и исходная ширина/высота овала; перенос позы отключён. "
+                + ("Включена строгая фиксация лица." if surgical else "Включена защитная маска без принудительной подстановки пикселей.")
+            )
+        else:
+            match_class = "BEST_AVAILABLE"
+            face_lock = face_mask = pixel_restore = feature_restore = False
+            face_lock_skip_reason = "Для фронтального шаблона не найден достаточно близкий и надёжно ориентированный фронтальный оригинал; сохранение формы лица задаётся промптом без жёсткой маски."
+            pose_mode_warning = "Среди четырёх исходников нет достаточно близкого фронтального ракурса; сходство нужно проверить вручную."
+            message = (
+                f"Режим ФРОНТ: выбрано лучшее доступное исходное фото №{selected_index + 1}, "
+                "но защитная маска не включена из-за различия ракурса/ориентации. Перенос позы не применяется; приоритет — исходная геометрия лица."
+            )
+
+    elif pose_mode == "HALF_TURN":
+        # When a real half-turn source already matches the template, treat it
+        # like the frontal identity-preserving path: keep the mask and do not
+        # reconstruct a new face. Transfer only the residual pose difference.
+        # Reuse the established CLOSE_GUIDED envelope from the previous
+        # mask-first implementation. This deliberately accepts the closest
+        # real half-turn source instead of switching to reconstruction too early.
+        half_turn_source_safe = bool(close)
+        if half_turn_source_safe:
+            pose_transfer_required = False
+            pose_transfer_reason = None
+            match_class = "PIXEL_LOCK" if surgical else "CLOSE_GUIDED"
+            face_lock = bool(surgical)
+            face_mask = True
+            pixel_restore = bool(surgical)
+            feature_restore = bool(
+                float(yaw_delta_value) <= 9.0
+                and float(pitch_delta_value) <= 8.0
+                and float(roll_delta_value) <= 6.0
+                and expression_delta_value <= 0.20
+            )
+            face_lock_skip_reason = (
+                None if surgical else
+                "Режим ПОЛУОБОРОТ: найден реальный исходник близкого ракурса; сохраняем его лицо маской, без дополнительной реконструкции."
+            )
+            message = (
+                f"Режим ПОЛУОБОРОТ: выбран близкий реальный ракурс — фото №{selected_index + 1}. "
+                "Сходство защищено маской; дополнительный перенос позы не нужен."
+            )
+        else:
+            face_mask = False
+            face_lock = pixel_restore = feature_restore = False
+            if _requires_pose_transfer(deltas):
+                pose_transfer_required = True
+                pose_transfer_reason = (
+                    "Для полуоборота выбранный оригинал не совпадает с ракурсом шаблона; защитная маска отключена, "
+                    "чтобы не зафиксировать неверную проекцию. Выполняется умеренный перенос всей головы; "
+                    "геометрию и индивидуальные пропорции лица нельзя растягивать или округлять."
+                )
+                pose_mode_warning = "В исходниках нет достаточно близкого полуоборотного кадра; при переносе ракурса возможно некоторое снижение точности сходства."
+            else:
+                pose_transfer_required = False
+                pose_transfer_reason = None
+                pose_mode_warning = "Ракурс полуоборота измерен недостаточно уверенно; генерация продолжится без жёсткой маски."
+            # Keep the existing source-distance class; only mask/transfer routing changes.
+            face_lock_skip_reason = pose_transfer_reason or pose_mode_warning
+            message = (
+                f"Режим ПОЛУОБОРОТ: выбрано лучшее исходное фото №{selected_index + 1}. "
+                + ("Включён осторожный перенос позы из шаблона." if pose_transfer_required else "Перенос позы не включён из-за неопределённости измерения.")
+            )
+
+    elif pose_mode == "PROFILE":
+        profile_source_safe = (
+            orientation_safe
+            and source_yaw_abs is not None
+            and source_yaw_abs >= PROFILE_SOURCE_MIN_ABS_YAW_DEG
+            and yaw_delta_value is not None and float(yaw_delta_value) <= 15.0
+            and pitch_delta_value is not None and float(pitch_delta_value) <= 12.0
+            and roll_delta_value is not None and float(roll_delta_value) <= 10.0
+            and expression_delta_value <= 0.35
+        )
+        if profile_source_safe:
+            pose_transfer_required = False
+            pose_transfer_reason = None
+            match_class = "PIXEL_LOCK" if surgical else "CLOSE_GUIDED"
+            face_lock = bool(surgical)
+            face_mask = True
+            pixel_restore = bool(surgical)
+            feature_restore = bool(
+                float(yaw_delta_value) <= 9.0
+                and float(pitch_delta_value) <= 8.0
+                and float(roll_delta_value) <= 6.0
+                and expression_delta_value <= 0.20
+            )
+            face_lock_skip_reason = (
+                None if surgical else
+                "Режим ПРОФИЛЬ: найден реальный боковой исходник близкого ракурса; сохраняем видимые особенности без реконструкции."
+            )
+            message = f"Режим ПРОФИЛЬ: найден подходящий боковой оригинал №{selected_index + 1}; сходство защищено маской."
+        else:
+            pose_transfer_required = True
+            face_lock = face_mask = pixel_restore = feature_restore = False
+            match_class = "BEST_AVAILABLE"
+            if profile_reference_available:
+                pose_mode_warning = "Есть боковой референс, но выбранный ракурс или выражение не совпали достаточно точно; точность профиля требует проверки."
+            else:
+                pose_mode_warning = "В четырёх исходниках нет подходящего бокового снимка. Профиль будет сгенерирован с предупреждением; точное сходство невидимой стороны лица не гарантируется."
+            pose_transfer_reason = (
+                "Профильный ракурс отличается от выбранного оригинала; маска отключена, чтобы не зафиксировать неверную проекцию. "
+                "Необходимо опираться только на подтверждённые исходниками черты."
+            )
+            face_lock_skip_reason = pose_transfer_reason
+            message = (
+                f"Режим ПРОФИЛЬ: выбрано лучшее доступное исходное фото №{selected_index + 1}. "
+                "Маска отключена для построения ракурса. " + pose_mode_warning
+            )
+
+    else:
+        pose_mode_warning = "Не удалось надёжно определить абсолютный ракурс шаблона; применён консервативный режим по относительным углам."
+
     if selected_profile.get("orientation_normalized"):
         rotation = int(selected_profile.get("orientation_rotation_ccw", 0) or 0)
         message += f" Исходник автоматически повёрнут на {rotation}° против часовой стрелки и повторно проанализирован."
@@ -1087,6 +1293,9 @@ def choose_best_source(
         "face_lock_skip_reason": face_lock_skip_reason,
         "pose_transfer_required": bool(pose_transfer_required),
         "pose_transfer_reason": pose_transfer_reason,
+        "pose_mode": pose_mode,
+        "pose_mode_warning": pose_mode_warning,
+        "profile_reference_available": bool(profile_reference_available),
         "score": round(float(cost), 3),
         "message": message,
     }
