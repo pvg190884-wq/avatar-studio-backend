@@ -17,12 +17,13 @@ import os
 import time
 import tempfile
 import uuid
+import zipfile
 from datetime import datetime, timedelta
 
 import requests
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -76,6 +77,8 @@ MAX_BATCH_JOBS_PER_SERIES = 1
 MAX_ACTIVE_BATCH_SERIES_PER_USER = 1
 MAX_DIRECT_JOBS_PER_SERIES = 8
 MAX_DIRECT_SERIES_UPLOAD_BYTES = int(os.getenv("GPT_IMAGE_DIRECT_SERIES_MAX_UPLOAD_BYTES", str(40 * 1024 * 1024)))
+FACE_DIAGNOSTICS_DIR = os.path.join(OUTPUT_DIR, "face-diagnostics")
+FACE_DIAGNOSTICS_TTL_HOURS = max(1, int(os.getenv("CREATE_STUDIO_FACE_DIAGNOSTICS_TTL_HOURS", "24")))
 GPT_IMAGE_WORKER_CONCURRENCY = min(16, max(1, int(os.getenv("GPT_IMAGE_WORKER_CONCURRENCY", "8"))))
 WORKER_POLL_SECONDS = 1.0
 OPENAI_BATCH_POLL_SECONDS = max(15, int(os.getenv("GPT_IMAGE_BATCH_POLL_SECONDS", "30")))
@@ -1354,6 +1357,7 @@ def _reserve_direct_queue_series(
                 "direct_group_id": group_id,
                 "face_lock": task.get("face_lock"),
                 "identity_match": task.get("identity_match"),
+                "face_diagnostics": task.get("face_diagnostics"),
             }
             db.add(GPTImageJob(
                 job_id=job_id,
@@ -1411,6 +1415,7 @@ async def enqueue_direct_gpt_image_series(
     prompts_json: str = Form(...),
     group_id: str = Form(...),
     consent: bool = Form(False),
+    face_diagnostics: bool = Form(False),
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
@@ -1502,7 +1507,12 @@ async def enqueue_direct_gpt_image_series(
                 raise HTTPException(status_code=413, detail=f"Изображения для шаблона {index + 1} превышают лимит OpenAI 80 МБ.")
 
             face_lock_payload = None
-            if identity_match.get("face_lock"):
+            diagnostic_mask_error = None
+            # Diagnostic mode is opt-in and captures only the first selected
+            # template in this character series. It does not alter model,
+            # prompt, image inputs, queue concurrency, quality or billing.
+            diagnostic_for_task = bool(face_diagnostics and index == 0)
+            if identity_match.get("face_lock") or diagnostic_for_task:
                 if selected_index not in face_assets_cache:
                     try:
                         face_assets_cache[selected_index] = await asyncio.to_thread(
@@ -1511,15 +1521,19 @@ async def enqueue_direct_gpt_image_series(
                             identity_match["source_pose"].get("face_bbox"),
                         )
                     except FaceLockError as exc:
-                        # If the strict pixel mask cannot be built, continue on
-                        # the guided path using the same real source, and clearly
-                        # mark that exact pixel preservation is unavailable.
-                        identity_match["face_lock"] = False
-                        identity_match["match_class"] = "CLOSE_GUIDED"
-                        identity_match["message"] = (
-                            f"Выбрано исходное фото №{selected_index + 1}, но маска точного сохранения не построена ({exc}). "
-                            "Генерация продолжится по лучшему реальному ракурсу; сходство нужно проверить."
-                        )
+                        face_assets_cache[selected_index] = None
+                        if identity_match.get("face_lock"):
+                            # If the strict pixel mask cannot be built, continue on
+                            # the guided path using the same real source, and clearly
+                            # mark that exact pixel preservation is unavailable.
+                            identity_match["face_lock"] = False
+                            identity_match["match_class"] = "CLOSE_GUIDED"
+                            identity_match["message"] = (
+                                f"Выбрано исходное фото №{selected_index + 1}, но маска точного сохранения не построена ({exc}). "
+                                "Генерация продолжится по лучшему реальному ракурсу; сходство нужно проверить."
+                            )
+                        if diagnostic_for_task:
+                            diagnostic_mask_error = str(exc)
                 face_assets = face_assets_cache.get(selected_index)
                 if face_assets is not None and identity_match.get("face_lock"):
                     face_lock_payload = {
@@ -1529,6 +1543,20 @@ async def enqueue_direct_gpt_image_series(
                         "green_screen": bool(face_assets.green_screen),
                         "source_pose": identity_match["source_pose"],
                     }
+            else:
+                face_assets = None
+
+            face_diagnostics_payload = None
+            if diagnostic_for_task:
+                face_diagnostics_payload = {
+                    "enabled": True,
+                    "mask_png_b64": (
+                        base64.b64encode(face_assets.mask_png).decode("ascii")
+                        if face_assets is not None else None
+                    ),
+                    "mask_error": diagnostic_mask_error,
+                    "mask_sent_to_openai": bool(face_lock_payload),
+                }
 
             prompt += "\n\n" + (FACE_IDENTITY_LOCK_MULTIPLE_SOURCES if contact_sheet is not None else FACE_IDENTITY_LOCK_PRIMARY_ONLY)
             identity_prompt = _prompt_for_identity_match(identity_match, contact_sheet is not None)
@@ -1568,6 +1596,7 @@ async def enqueue_direct_gpt_image_series(
                 "images": images,
                 "face_lock": face_lock_payload,
                 "identity_match": identity_payload,
+                "face_diagnostics": face_diagnostics_payload,
             })
     except PoseMatchingError as exc:
         raise HTTPException(status_code=422, detail=f"Не удалось подобрать ракурс: {exc} OpenAI не вызывался.")
@@ -1983,6 +2012,161 @@ def _submit_next_preparing_batch_sync() -> bool:
         return True
 
 
+
+def _diagnostic_extension(mime: str | None, name: str | None = None) -> str:
+    if mime and mime.lower() in {"image/jpeg", "image/jpg"}:
+        return ".jpg"
+    if mime and mime.lower() == "image/webp":
+        return ".webp"
+    if mime and mime.lower() == "image/png":
+        return ".png"
+    extension = os.path.splitext(str(name or ""))[1].lower()
+    return extension if extension in {".jpg", ".jpeg", ".png", ".webp"} else ".bin"
+
+
+def _prune_face_diagnostics() -> None:
+    """Remove expired diagnostic bundles; source photos are retained for 24h only."""
+    if not os.path.isdir(FACE_DIAGNOSTICS_DIR):
+        return
+    cutoff = time.time() - FACE_DIAGNOSTICS_TTL_HOURS * 3600
+    for entry in os.scandir(FACE_DIAGNOSTICS_DIR):
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        try:
+            if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                import shutil
+                shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def _save_face_diagnostic_bundle(
+    *,
+    job_id: str,
+    payload: dict,
+    provider_image_bytes: bytes,
+    after_face_lock_bytes: bytes,
+    final_delivered_bytes: bytes,
+    final_delivered_mime: str | None,
+    face_lock_result: dict | None,
+    billing: dict,
+) -> dict:
+    """Save private intermediate artifacts for one explicitly opted-in job."""
+    from PIL import Image, ImageOps
+
+    diagnostic = payload.get("face_diagnostics") or {}
+    if not diagnostic.get("enabled"):
+        return {"available": False, "reason": "not_enabled"}
+
+    _prune_face_diagnostics()
+    bundle_dir = os.path.join(FACE_DIAGNOSTICS_DIR, job_id)
+    os.makedirs(bundle_dir, exist_ok=True)
+    raw_images = payload.get("images") or []
+    if not raw_images:
+        raise RuntimeError("Нет исходного изображения для диагностического комплекта.")
+
+    source = raw_images[0]
+    source_bytes = base64.b64decode(source["data"], validate=True)
+    scene = raw_images[-1]
+    scene_bytes = base64.b64decode(scene["data"], validate=True)
+    source_ext = _diagnostic_extension(source.get("mime"), source.get("name"))
+    scene_ext = _diagnostic_extension(scene.get("mime"), scene.get("name"))
+
+    artifacts = {
+        f"01-selected-original{source_ext}": source_bytes,
+    }
+    # The direct-series input order is: selected original, optional free
+    # contact sheet of the other real views, then the template scene.
+    if len(raw_images) >= 3:
+        contact_sheet = raw_images[1]
+        contact_bytes = base64.b64decode(contact_sheet["data"], validate=True)
+        contact_ext = _diagnostic_extension(contact_sheet.get("mime"), contact_sheet.get("name"))
+        artifacts[f"02-additional-real-views{contact_ext}"] = contact_bytes
+    artifacts.update({
+        f"03-template-scene{scene_ext}": scene_bytes,
+        "06-openai-before-face-lock.png": provider_image_bytes,
+        "07-after-face-lock.png": after_face_lock_bytes,
+        f"08-final-delivered{_diagnostic_extension(final_delivered_mime)}": final_delivered_bytes,
+    })
+
+    mask_b64 = (
+        (payload.get("face_lock") or {}).get("mask_png_b64")
+        or diagnostic.get("mask_png_b64")
+    )
+    mask_bytes = None
+    if mask_b64:
+        try:
+            mask_bytes = base64.b64decode(mask_b64, validate=True)
+            if not mask_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                mask_bytes = None
+        except Exception:
+            mask_bytes = None
+    if mask_bytes:
+        artifacts["04-face-mask.png"] = mask_bytes
+        try:
+            base = Image.open(io.BytesIO(source_bytes))
+            base = ImageOps.exif_transpose(base).convert("RGBA")
+            mask = Image.open(io.BytesIO(mask_bytes)).convert("RGBA")
+            if mask.size != base.size:
+                mask = mask.resize(base.size, Image.Resampling.LANCZOS)
+            alpha = mask.getchannel("A")
+            tint = Image.new("RGBA", base.size, (255, 40, 100, 0))
+            tint.putalpha(alpha.point(lambda value: int(value * 0.30)))
+            overlay = Image.alpha_composite(base, tint)
+            out = io.BytesIO()
+            overlay.save(out, format="PNG", optimize=True)
+            artifacts["05-mask-overlay.png"] = out.getvalue()
+        except Exception as exc:
+            print(f"Face diagnostics mask overlay skipped for {job_id}: {type(exc).__name__}: {exc}")
+
+    for filename, data in artifacts.items():
+        path = os.path.join(bundle_dir, filename)
+        temp_path = path + ".tmp"
+        with open(temp_path, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+
+    identity = payload.get("identity_match") or {}
+    manifest = {
+        "job_id": job_id,
+        "created_at_utc": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "retention_hours": FACE_DIAGNOSTICS_TTL_HOURS,
+        "selected_source_index_1based": (int(identity.get("source_index", 0)) + 1),
+        "selected_source_name": identity.get("source_name") or source.get("name"),
+        "match_class": identity.get("match_class"),
+        "identity_score": identity.get("score"),
+        "pose_deltas": identity.get("deltas"),
+        "source_pose": identity.get("source_pose"),
+        "target_pose": identity.get("target_pose"),
+        "face_lock_sent_to_openai": bool((payload.get("face_lock") or {}).get("mask_png_b64")),
+        "diagnostic_mask_available": bool(mask_bytes),
+        "diagnostic_mask_error": diagnostic.get("mask_error"),
+        "face_lock_result": face_lock_result,
+        "usage": {
+            key: billing.get(key)
+            for key in ("provider_cost_usd", "image_input_tokens", "text_input_tokens", "image_output_tokens")
+        },
+        "artifacts": list(artifacts.keys()),
+        "note": "Архив содержит персональные фотографии для диагностики; доступен только владельцу задания и автоматически удаляется по истечении срока хранения.",
+    }
+    manifest_path = os.path.join(bundle_dir, "manifest.json")
+    with open(manifest_path + ".tmp", "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, ensure_ascii=False, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(manifest_path + ".tmp", manifest_path)
+
+    return {
+        "available": True,
+        "download_url": f"/api/create/gpt-batch/diagnostics/{job_id}",
+        "expires_at_utc": (datetime.utcnow() + timedelta(hours=FACE_DIAGNOSTICS_TTL_HOURS)).isoformat(timespec="seconds") + "Z",
+        "artifact_count": len(artifacts) + 1,
+        "face_lock_sent_to_openai": bool((payload.get("face_lock") or {}).get("mask_png_b64")),
+    }
+
+
 def _finalize_saved_job_sync(job_id: str) -> bool:
     """Finish billing/export for an already generated image; never calls OpenAI."""
     db = SessionLocal()
@@ -2008,6 +2192,7 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
 
         with open(raw_path, "rb") as handle:
             image_bytes = handle.read()
+        provider_image_bytes = image_bytes  # snapshot before any face restoration
 
         face_lock = payload.get("face_lock") or None
         identity_match = payload.get("identity_match") or {}
@@ -2089,6 +2274,35 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
                 else:
                     public_identity["message"] = (public_identity.get("message") or "") + " Маска использовалась при генерации, но точечное наложение оригинала пропущено, чтобы избежать эффекта наклейки: " + str(face_lock_result.get("reason") or "совмещение не прошло контроль")
             output_info["identity_match"] = public_identity
+        diagnostic_info = None
+        if (payload.get("face_diagnostics") or {}).get("enabled"):
+            try:
+                final_delivered_bytes = None
+                if output_path and os.path.isfile(output_path):
+                    with open(output_path, "rb") as handle:
+                        final_delivered_bytes = handle.read()
+                if final_delivered_bytes is None:
+                    final_delivered_bytes = image_bytes
+                diagnostic_info = _save_face_diagnostic_bundle(
+                    job_id=job_id,
+                    payload=payload,
+                    provider_image_bytes=provider_image_bytes,
+                    after_face_lock_bytes=image_bytes,
+                    final_delivered_bytes=final_delivered_bytes,
+                    final_delivered_mime=output_mime,
+                    face_lock_result=face_lock_result,
+                    billing=billing,
+                )
+            except Exception as diagnostic_exc:
+                # Diagnostics are strictly observational: failure must never
+                # block delivery, billing finalization, or trigger another API call.
+                print(f"Face diagnostics failed for {job_id}: {type(diagnostic_exc).__name__}: {diagnostic_exc}")
+                diagnostic_info = {
+                    "available": False,
+                    "error": f"{type(diagnostic_exc).__name__}: {str(diagnostic_exc)[:240]}",
+                }
+        if diagnostic_info is not None:
+            output_info["face_diagnostics"] = diagnostic_info
         _finish_success(db, job_id, row.user_id, output_path, output_mime, billing, output_info=output_info)
         if output_path != raw_path and raw_path and os.path.exists(raw_path):
             try:
@@ -2280,6 +2494,7 @@ async def _worker_loop():
     global _LAST_BATCH_POLL
     running: set = set()
     last_maintenance = 0.0
+    last_diagnostic_prune = 0.0
     while True:
         try:
             now = time.monotonic()
@@ -2291,6 +2506,9 @@ async def _worker_loop():
                 if OPENAI_BATCH_ENABLED:
                     await asyncio.to_thread(_submit_next_preparing_batch_sync)
                 await asyncio.to_thread(_finalize_pending_jobs_sync)
+                if now - last_diagnostic_prune >= 300.0:
+                    last_diagnostic_prune = now
+                    await asyncio.to_thread(_prune_face_diagnostics)
 
             # Top up free slots. A slot that finds no QUEUED row returns False.
             claimed_none = False
@@ -2993,4 +3211,49 @@ async def gpt_image_job_result(
         row.output_path,
         media_type=row.output_mime or mimetypes.guess_type(row.output_path)[0] or "application/octet-stream",
         filename=f"create-studio-gpt-{job_id}{extension}",
+    )
+
+
+@router.get("/diagnostics/{job_id}")
+async def gpt_image_face_diagnostics(
+    job_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Download a private, short-lived diagnostics ZIP for the owning user only."""
+    row = db.query(GPTImageJob).filter(
+        GPTImageJob.job_id == job_id,
+        GPTImageJob.user_id == user_id,
+    ).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Диагностическое задание не найдено.")
+    try:
+        output_info = json.loads(row.output_info or "{}")
+    except (TypeError, ValueError):
+        output_info = {}
+    diagnostic_info = output_info.get("face_diagnostics") if isinstance(output_info, dict) else None
+    if not isinstance(diagnostic_info, dict) or not diagnostic_info.get("available"):
+        raise HTTPException(status_code=404, detail="Диагностические материалы для этого задания не сохранены.")
+
+    bundle_dir = os.path.abspath(os.path.join(FACE_DIAGNOSTICS_DIR, job_id))
+    diagnostics_root = os.path.abspath(FACE_DIAGNOSTICS_DIR)
+    if os.path.commonpath([bundle_dir, diagnostics_root]) != diagnostics_root or not os.path.isdir(bundle_dir):
+        raise HTTPException(status_code=404, detail="Диагностический архив уже удалён или недоступен.")
+    if time.time() - os.path.getmtime(bundle_dir) > FACE_DIAGNOSTICS_TTL_HOURS * 3600:
+        import shutil
+        shutil.rmtree(bundle_dir, ignore_errors=True)
+        raise HTTPException(status_code=410, detail="Срок хранения диагностических материалов истёк.")
+
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for root, _dirs, files in os.walk(bundle_dir):
+            for filename in files:
+                path = os.path.join(root, filename)
+                arcname = os.path.relpath(path, bundle_dir)
+                zf.write(path, arcname)
+    archive.seek(0)
+    return StreamingResponse(
+        archive,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="create-studio-face-diagnostics-{job_id}.zip"'},
     )
