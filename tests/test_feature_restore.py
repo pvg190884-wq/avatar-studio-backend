@@ -1,4 +1,5 @@
 import io
+import math
 import sys
 import types
 import unittest
@@ -117,6 +118,86 @@ class FeatureRestoreTests(unittest.TestCase):
         self.assertEqual(selected["match_class"], "CLOSE_GUIDED")
         self.assertTrue(selected["face_mask"])
         self.assertFalse(selected["feature_restore"])
+
+
+
+# Diagnostic-only regional candidate tests. These never affect the delivered
+# provider image; the batch finalizer stores a separate candidate artifact.
+from routers.create_studio_face_lock import build_regional_feature_restore_candidate
+
+REGION_IDS = {
+    "left_eye_brow": (70, 63, 105, 66, 107, 55, 65, 52, 53, 46, 33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246),
+    "right_eye_brow": (300, 293, 334, 296, 336, 285, 295, 282, 283, 276, 263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466),
+    "nose": (168, 6, 197, 195, 5, 4, 2, 1, 98, 97, 99, 129, 358, 327, 326, 94, 19),
+    "mouth": (61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95, 78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 409, 270, 269, 267, 0, 37, 39, 40, 185),
+}
+
+
+def _regional_profile(dx=0.0, dy=0.0, yaw=0.0):
+    points = {}
+    boxes = {
+        "left_eye_brow": (185.0, 245.0, 45.0, 24.0),
+        "right_eye_brow": (327.0, 245.0, 45.0, 24.0),
+        "nose": (256.0, 302.0, 24.0, 42.0),
+        "mouth": (256.0, 375.0, 58.0, 24.0),
+    }
+    for region_name, ids in REGION_IDS.items():
+        cx, cy, rx, ry = boxes[region_name]
+        for index, landmark_id in enumerate(ids):
+            angle = -math.pi / 2 + 2.0 * math.pi * index / len(ids)
+            x = cx + rx * math.cos(angle) + dx
+            y = cy + ry * math.sin(angle) + dy
+            points[str(landmark_id)] = [x / 512.0, y / 768.0]
+    return {
+        "yaw_deg": yaw,
+        "pitch_deg": 0.0,
+        "roll_deg": 0.0,
+        "expression_index": 0.20,
+        "face_width_px": 180,
+        "face_height_px": 230,
+        "keypoints": points,
+    }
+
+
+class RegionalFeatureCandidateTests(unittest.TestCase):
+    def test_candidate_is_created_separately_for_stable_regions(self):
+        source_profile = _regional_profile()
+        target_profile = _regional_profile(dx=5.0, dy=-3.0)
+        with patch("routers.create_studio_pose_matching.analyse_face_pose", lambda _data: target_profile):
+            candidate, metadata = build_regional_feature_restore_candidate(
+                _image_bytes((180, 130, 110)),
+                _image_bytes((35, 45, 55)),
+                source_profile,
+            )
+        self.assertTrue(metadata["candidate_ready"], metadata)
+        self.assertFalse(metadata["promoted_to_final"])
+        self.assertIn("left_eye_brow", metadata["regions_applied"])
+        self.assertTrue(candidate)
+
+    def test_candidate_skips_when_template_angle_is_too_different(self):
+        source_profile = _regional_profile(yaw=0.0)
+        target_profile = _regional_profile(yaw=18.0)
+        with patch("routers.create_studio_pose_matching.analyse_face_pose", lambda _data: target_profile):
+            candidate, metadata = build_regional_feature_restore_candidate(
+                _image_bytes((180, 130, 110)),
+                _image_bytes((35, 45, 55)),
+                source_profile,
+            )
+        self.assertIsNone(candidate)
+        self.assertFalse(metadata["candidate_ready"])
+        self.assertIn("Поза или выражение", metadata["reason"])
+
+    def test_candidate_skips_when_dense_region_landmarks_are_missing(self):
+        source_profile = _profile(yaw=0.0, expression=0.20)
+        target_profile = _profile(yaw=0.0, expression=0.20)
+        with patch("routers.create_studio_pose_matching.analyse_face_pose", lambda _data: target_profile):
+            candidate, metadata = build_regional_feature_restore_candidate(
+                _image_bytes((180, 130, 110)),
+                _image_bytes((35, 45, 55)),
+                source_profile,
+            )
+        self.assertIsNone(candidate)
+        self.assertFalse(metadata["candidate_ready"])
 
 
 if __name__ == "__main__":
