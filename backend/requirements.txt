@@ -10,6 +10,7 @@ imageio-ffmpeg
 openai
 Pillow>=10.3.0
 rawpy>=0.21.0
-numpy>=1.26,<2
-opencv-contrib-python==4.11.0.86
-mediapipe==0.10.35
+numpy==1.26.4
+opencv-contrib-python==4.10.0.84
+mediapipe==0.10.21
+protobuf>=4.25.3,<5
