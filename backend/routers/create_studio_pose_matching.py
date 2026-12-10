@@ -40,9 +40,15 @@ POSE_MODEL_POINTS = np.asarray(
     dtype=np.float64,
 )
 
+# Store the stable alignment points plus the complete MediaPipe face oval.
+# The extra contour points are required for a softly feathered inner-face
+# composite after generation; they do not affect pose scoring.
 ALIGNMENT_LANDMARK_IDS = (
     10, 33, 133, 159, 145, 263, 362, 386, 374,
     1, 152, 61, 291, 13, 14, 234, 454,
+    338, 297, 332, 284, 251, 389, 356, 323, 361, 288,
+    397, 365, 379, 378, 400, 377, 148, 176, 149, 150,
+    136, 172, 58, 132, 93, 127, 162, 21, 54, 103, 67, 109,
 )
 
 
@@ -624,6 +630,7 @@ def choose_best_source(
             "face_lock": False,
             "face_mask": False,
             "pixel_restore": False,
+            "feature_restore": False,
             "face_lock_skip_reason": "На шаблоне не удалось надёжно измерить лицо; защитная маска и точечная фиксация отключены.",
             "score": None,
             "message": (
@@ -676,6 +683,7 @@ def choose_best_source(
         face_lock = True
         face_mask = True
         pixel_restore = True
+        feature_restore = False
         orientation_note = " Исходник автоматически повёрнут и приведён к вертикальной ориентации." if selected_profile.get("orientation_normalized") else ""
         message = f"Автоподбор: фото №{selected_index + 1}; ракурс и выражение близки к шаблону. Включена защитная маска FaceLock и точечное восстановление оригинала.{orientation_note}"
     elif close:
@@ -686,20 +694,36 @@ def choose_best_source(
         face_lock = False
         face_mask = True
         pixel_restore = False
+        # CLOSE_GUIDED uses a more conservative inner-face feature composite
+        # only when the original and template expressions are close enough.
+        # The final output is checked again after generation using its own
+        # Face Mesh; if pose/alignment does not pass, no pixels are pasted.
+        feature_restore = bool(
+            float(deltas["yaw_deg"]) <= 9.0
+            and float(deltas["pitch_deg"]) <= 8.0
+            and float(deltas["roll_deg"]) <= 6.0
+            and float(deltas["expression"] or 0.0) <= 0.20
+        )
         face_lock_skip_reason = (
-            "Защитная маска будет отправлена в OpenAI; точечное наложение исходных пикселей "
-            "пропущено из-за умеренного отличия выражения, чтобы избежать шва."
+            "Защитная маска будет отправлена в OpenAI. После генерации будет предпринята точечная подстановка внутренних черт лица "
+            "по ключевым точкам; она применится только при успешном геометрическом контроле."
+            if feature_restore else
+            "Защитная маска будет отправлена в OpenAI; точечное восстановление пропущено из-за слишком большого отличия позы или выражения."
         )
         message = (
             f"Автоподбор: фото №{selected_index + 1}; ракурс достаточно близкий. "
-            "Включена защитная маска лица; точечное наложение оригинальных пикселей отключено, "
-            "чтобы не получить эффект наклейки. Проверьте сходство."
+            + (
+                "Включена защитная маска и проверяемое точечное восстановление лица по ключевым точкам."
+                if feature_restore else
+                "Включена защитная маска; точечное восстановление отключено из-за несовпадения позы/выражения."
+            )
         )
     else:
         match_class = "BEST_AVAILABLE"
         face_lock = False
         face_mask = False
         pixel_restore = False
+        feature_restore = False
         if not orientation_safe:
             face_lock_skip_reason = "Физическая ориентация выбранного исходника не подтверждена; FaceLock отключён до проверки ориентации."
             message = f"Автоподбор: фото №{selected_index + 1}, но ориентация исходника не подтверждена. Генерация продолжится без пиксельной фиксации; проверьте сходство."
@@ -721,6 +745,7 @@ def choose_best_source(
         "face_lock": face_lock,
         "face_mask": bool(face_mask),
         "pixel_restore": bool(pixel_restore),
+        "feature_restore": bool(feature_restore),
         "face_lock_skip_reason": face_lock_skip_reason,
         "score": round(float(cost), 3),
         "message": message,
