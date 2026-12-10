@@ -1,3 +1,4 @@
+
 """
 Отдельный GPT Image-маршрут для раздела «Фотореализм».
 Существующие Qwen/Wan и RunPod-маршруты не изменяет.
@@ -452,6 +453,8 @@ def call_openai(
     reference_name: str = None,
     reference_mime: str = None,
     image_inputs: list[dict] = None,
+    mask_data: bytes = None,
+    mask_name: str = "face-protection-mask.png",
     quality: str = None,
     complexity: str = None,
     size: str = None,
@@ -475,6 +478,11 @@ def call_openai(
             files.append(("image[]", (reference_name, reference_data, reference_mime)))
     if not files:
         raise HTTPException(status_code=400, detail="Не передано ни одного исходного изображения.")
+
+    # The mask is applied to the first image[] input. Transparent mask pixels
+    # are editable; opaque pixels identify the protected original face area.
+    if mask_data:
+        files.append(("mask", (mask_name, mask_data, "image/png")))
 
     headers = {
         "Authorization": f"Bearer {api_key}",
