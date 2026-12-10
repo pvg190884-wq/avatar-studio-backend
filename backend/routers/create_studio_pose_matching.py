@@ -59,14 +59,36 @@ def _open_rgb(image_bytes: bytes) -> Image.Image:
 
 
 def _get_face_mesh():
+    # OpenCV is required for reliable 3D yaw/pitch estimation. Do not silently
+    # continue with roll-only matching: that could select the wrong source face.
+    try:
+        import cv2  # noqa: F401
+    except Exception as exc:
+        raise PoseMatchingError(
+            f"OpenCV недоступен ({type(exc).__name__}: {exc}). Проверьте backend/requirements.txt: "
+            "opencv-contrib-python==4.10.0.84. OpenAI не вызывался."
+        ) from exc
+
     try:
         import mediapipe as mp
-        face_mesh_api = mp.solutions.face_mesh
     except Exception as exc:  # deployment dependency guard
         raise PoseMatchingError(
-            "На Backend недоступен MediaPipe Face Mesh. Установите зависимости из обновлённого backend/requirements.txt; "
-            "платные запросы не отправлялись."
+            f"MediaPipe не импортируется ({type(exc).__name__}: {exc}). Требуются Python 3.12 и "
+            "mediapipe==0.10.21. OpenAI не вызывался."
         ) from exc
+
+    # This implementation intentionally uses the legacy FaceMesh Solutions API.
+    # MediaPipe 0.10.30+ removed mp.solutions from PyPI wheels, so detect that
+    # explicitly instead of returning an opaque ImportError/AttributeError.
+    face_mesh_api = getattr(getattr(mp, "solutions", None), "face_mesh", None)
+    if face_mesh_api is None:
+        version = getattr(mp, "__version__", "unknown")
+        raise PoseMatchingError(
+            f"Установлен MediaPipe {version}, в котором отсутствует mp.solutions.face_mesh. "
+            "Для текущего кода нужна версия mediapipe==0.10.21 и Python 3.12. "
+            "Обновите backend/requirements.txt и пересоберите Railway без кэша. OpenAI не вызывался."
+        )
+
     return face_mesh_api.FaceMesh(
         static_image_mode=True,
         max_num_faces=5,
@@ -218,14 +240,19 @@ def _prepare_detection_image(image_bytes: bytes):
     """Return (PIL image, full RGB, detection RGB) with EXIF already applied."""
     image = _open_rgb(image_bytes)
     try:
-        import cv2
         rgb = np.asarray(image, dtype=np.uint8)
         max_edge = 1600
         scale = min(1.0, max_edge / max(image.width, image.height))
         if scale < 1.0:
             detect_width = max(1, int(round(image.width * scale)))
             detect_height = max(1, int(round(image.height * scale)))
-            detect_rgb = cv2.resize(rgb, (detect_width, detect_height), interpolation=cv2.INTER_AREA)
+            # PIL resizing avoids importing OpenCV before the runtime dependency
+            # check, so a missing cv2 package produces a precise diagnostic.
+            detect_image = image.resize((detect_width, detect_height), Image.Resampling.LANCZOS)
+            try:
+                detect_rgb = np.asarray(detect_image, dtype=np.uint8)
+            finally:
+                detect_image.close()
         else:
             detect_rgb = rgb
         return image, rgb, detect_rgb
@@ -292,8 +319,14 @@ def analyse_face_poses(image_list: list[dict[str, Any]]) -> list[dict[str, Any] 
         return results
     except PoseMatchingError:
         raise
+    except ImportError as exc:
+        raise PoseMatchingError(
+            f"Не удалось импортировать библиотеку анализа ракурсов ({type(exc).__name__}: {exc}). "
+            "Проверьте Python 3.12, mediapipe==0.10.21 и opencv-contrib-python==4.10.0.84. "
+            "OpenAI не вызывался."
+        ) from exc
     except Exception as exc:
-        raise PoseMatchingError(f"Не удалось измерить группу ракурсов: {type(exc).__name__}.") from exc
+        raise PoseMatchingError(f"Не удалось измерить группу ракурсов: {type(exc).__name__}: {exc}.") from exc
     finally:
         for image, _detect_rgb in prepared:
             try:
