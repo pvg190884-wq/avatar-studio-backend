@@ -540,6 +540,305 @@ def restore_original_face_aligned(
             pass
 
 
+
+# Local feature groups used only to build a non-destructive diagnostic
+# candidate. The delivered image is never replaced by this candidate.
+_REGIONAL_FEATURE_GROUPS = {
+    "left_eye_brow": {
+        "ids": (70, 63, 105, 66, 107, 55, 65, 52, 53, 46, 33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246),
+        "expand": 1.22,
+        "category": "eye",
+    },
+    "right_eye_brow": {
+        "ids": (300, 293, 334, 296, 336, 285, 295, 282, 283, 276, 263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466),
+        "expand": 1.22,
+        "category": "eye",
+    },
+    "nose": {
+        "ids": (168, 6, 197, 195, 5, 4, 2, 1, 98, 97, 99, 129, 358, 327, 326, 94, 19),
+        "expand": 1.28,
+        "category": "nose",
+    },
+    "mouth": {
+        "ids": (61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95, 78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 409, 270, 269, 267, 0, 37, 39, 40, 185),
+        "expand": 1.22,
+        "category": "mouth",
+    },
+}
+
+
+def build_regional_feature_restore_candidate(
+    source_image_bytes: bytes,
+    generated_image_bytes: bytes,
+    source_pose: dict,
+    max_expression_delta: float = 0.22,
+) -> tuple[bytes | None, dict]:
+    """Build a diagnostic-only, region-by-region face-restoration candidate.
+
+    This is deliberately non-destructive: callers must store the returned
+    candidate separately and must not replace the delivered provider image.
+    Each eye/brow, nose and mouth region is aligned independently with a
+    similarity transform. A region is omitted unless its own dense landmark
+    fit passes strict residual, scale and rotation checks. At least one eye
+    region plus the nose or mouth must pass before a candidate is produced.
+    """
+    try:
+        import cv2
+        from routers.create_studio_pose_matching import analyse_face_pose
+    except Exception as exc:
+        return None, {
+            "candidate_ready": False,
+            "method": "regional_feature_candidate_skipped",
+            "reason": f"Модуль регионального совмещения недоступен: {type(exc).__name__}.",
+        }
+
+    source = None
+    generated = None
+    try:
+        source = _open_rgb(source_image_bytes)
+        generated = Image.open(io.BytesIO(generated_image_bytes))
+        generated = ImageOps.exif_transpose(generated).convert("RGB")
+        generated.load()
+        dst_pose = analyse_face_pose(generated_image_bytes)
+        if not dst_pose:
+            return None, {
+                "candidate_ready": False,
+                "method": "regional_feature_candidate_skipped",
+                "reason": "На результате не удалось обнаружить лицо.",
+            }
+
+        src = source_pose or {}
+        dst = dst_pose
+        def angle_delta(a, b):
+            delta = abs(float(a) - float(b)) % 360.0
+            return min(delta, 360.0 - delta)
+
+        pose_deltas = {}
+        for field in ("yaw_deg", "pitch_deg", "roll_deg"):
+            a, b = src.get(field), dst.get(field)
+            if a is None or b is None:
+                return None, {
+                    "candidate_ready": False,
+                    "method": "regional_feature_candidate_skipped",
+                    "reason": f"Нельзя безопасно оценить разницу {field}.",
+                }
+            pose_deltas[field] = round(angle_delta(a, b), 3)
+
+        expression_a = src.get("expression_index")
+        expression_b = dst.get("expression_index")
+        expression_delta = (
+            abs(float(expression_a) - float(expression_b))
+            if expression_a is not None and expression_b is not None else None
+        )
+        if (
+            pose_deltas["yaw_deg"] > 8.5
+            or pose_deltas["pitch_deg"] > 8.5
+            or pose_deltas["roll_deg"] > 7.5
+            or expression_delta is None
+            or expression_delta > float(max_expression_delta)
+        ):
+            return None, {
+                "candidate_ready": False,
+                "method": "regional_feature_candidate_skipped",
+                "reason": "Поза или выражение отличаются сильнее безопасного диапазона; региональное восстановление не выполнялось.",
+                "pose_delta": pose_deltas,
+                "expression_delta": round(expression_delta, 4) if expression_delta is not None else None,
+            }
+
+        src_map = src.get("keypoints") or {}
+        dst_map = dst.get("keypoints") or {}
+        src_h, src_w = source.height, source.width
+        dst_h, dst_w = generated.height, generated.width
+        face_width = max(float(src.get("face_width_px", 1)), 1.0)
+        source_rgb = np.asarray(source, dtype=np.uint8)
+        current_rgb = np.asarray(generated, dtype=np.uint8).copy()
+        region_results = {}
+        applied_categories = set()
+        applied_names = []
+
+        for region_name, config in _REGIONAL_FEATURE_GROUPS.items():
+            region_ids = [str(value) for value in config["ids"] if str(value) in src_map and str(value) in dst_map]
+            if len(region_ids) < 8:
+                region_results[region_name] = {
+                    "applied": False,
+                    "reason": "Недостаточно общих ключевых точек в этой области.",
+                    "landmarks": len(region_ids),
+                }
+                continue
+
+            source_points = np.asarray(
+                [[float(src_map[key][0]) * src_w, float(src_map[key][1]) * src_h] for key in region_ids],
+                dtype=np.float32,
+            )
+            target_points = np.asarray(
+                [[float(dst_map[key][0]) * dst_w, float(dst_map[key][1]) * dst_h] for key in region_ids],
+                dtype=np.float32,
+            )
+            matrix, inliers = cv2.estimateAffinePartial2D(
+                source_points,
+                target_points,
+                method=cv2.RANSAC,
+                ransacReprojThreshold=max(1.8, face_width * 0.010),
+                maxIters=2000,
+                confidence=0.995,
+                refineIters=12,
+            )
+            inlier_count = int(np.count_nonzero(inliers)) if inliers is not None else 0
+            minimum_inliers = max(6, int(math.ceil(len(region_ids) * 0.65)))
+            if matrix is None or inliers is None or inlier_count < minimum_inliers:
+                region_results[region_name] = {
+                    "applied": False,
+                    "reason": "Локальная геометрия области не прошла проверку RANSAC.",
+                    "landmarks": len(region_ids),
+                    "inliers": inlier_count,
+                }
+                continue
+
+            projected = cv2.transform(source_points.reshape(1, -1, 2), matrix).reshape(-1, 2)
+            residuals = np.linalg.norm(projected - target_points, axis=1)
+            inlier_mask = inliers.reshape(-1).astype(bool)
+            inlier_residuals = residuals[inlier_mask]
+            median_residual = float(np.median(inlier_residuals))
+            p90_residual = float(np.percentile(inlier_residuals, 90))
+            relative_median = median_residual / face_width
+            relative_p90 = p90_residual / face_width
+            scale = math.hypot(float(matrix[0, 0]), float(matrix[0, 1]))
+            rotation = abs(math.degrees(math.atan2(float(matrix[1, 0]), float(matrix[0, 0]))))
+            if not (
+                0.90 <= scale <= 1.12
+                and rotation <= 6.0
+                and relative_median <= 0.012
+                and relative_p90 <= 0.028
+            ):
+                region_results[region_name] = {
+                    "applied": False,
+                    "reason": "Локальная ошибка совмещения выше безопасного порога.",
+                    "landmarks": len(region_ids),
+                    "inliers": inlier_count,
+                    "relative_median": round(relative_median, 5),
+                    "relative_p90": round(relative_p90, 5),
+                    "scale": round(scale, 4),
+                    "rotation_deg": round(rotation, 2),
+                }
+                continue
+
+            # Build a compact convex-hull matte around this feature group only.
+            # Hairline, jaw silhouette and broad cheek regions are intentionally
+            # excluded; the candidate restores identifiable inner details.
+            hull = cv2.convexHull(source_points.reshape(-1, 1, 2))
+            hull_points = hull.reshape(-1, 2)
+            center = hull_points.mean(axis=0, keepdims=True)
+            expanded_hull = center + (hull_points - center) * float(config["expand"])
+            region_mask = np.zeros((src_h, src_w), dtype=np.uint8)
+            cv2.fillConvexPoly(region_mask, np.round(expanded_hull).astype(np.int32), 255)
+            dilation = max(1, int(round(face_width * 0.012)))
+            kernel_size = dilation * 2 + 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+            region_mask = cv2.dilate(region_mask, kernel, iterations=1)
+            source_sigma = max(1.5, face_width * 0.012)
+            region_mask = cv2.GaussianBlur(region_mask, (0, 0), sigmaX=source_sigma)
+
+            warped_rgb = cv2.warpAffine(
+                source_rgb,
+                matrix,
+                (dst_w, dst_h),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0),
+            )
+            warped_alpha = cv2.warpAffine(
+                region_mask,
+                matrix,
+                (dst_w, dst_h),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+            warped_alpha = cv2.GaussianBlur(
+                np.clip(warped_alpha, 0, 255).astype(np.uint8),
+                (0, 0),
+                sigmaX=max(1.5, float(dst.get("face_width_px", 200)) * 0.012),
+            )
+
+            # Only a tiny low-frequency boundary correction is allowed; the
+            # actual feature pixels remain sourced from the real photograph.
+            edge = (warped_alpha >= 45) & (warped_alpha <= 210)
+            if int(edge.sum()) >= 30:
+                source_lab = cv2.cvtColor(warped_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+                target_lab = cv2.cvtColor(current_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+                delta = np.median(target_lab[edge] - source_lab[edge], axis=0)
+                delta = np.clip(delta, np.asarray([-3.0, -2.0, -2.0]), np.asarray([3.0, 2.0, 2.0]))
+                source_lab += delta.reshape(1, 1, 3)
+                warped_rgb = cv2.cvtColor(np.uint8(np.clip(source_lab, 0, 255)), cv2.COLOR_LAB2RGB)
+                colour_delta = [round(float(value), 3) for value in delta]
+            else:
+                colour_delta = [0.0, 0.0, 0.0]
+
+            alpha = warped_alpha.astype(np.float32)[:, :, None] / 255.0
+            current_rgb = np.uint8(np.clip(
+                warped_rgb.astype(np.float32) * alpha + current_rgb.astype(np.float32) * (1.0 - alpha),
+                0,
+                255,
+            ))
+            applied_categories.add(str(config["category"]))
+            applied_names.append(region_name)
+            region_results[region_name] = {
+                "applied": True,
+                "landmarks": len(region_ids),
+                "inliers": inlier_count,
+                "relative_median": round(relative_median, 5),
+                "relative_p90": round(relative_p90, 5),
+                "scale": round(scale, 4),
+                "rotation_deg": round(rotation, 2),
+                "colour_delta_lab": colour_delta,
+            }
+
+        eye_regions = [name for name in applied_names if name in {"left_eye_brow", "right_eye_brow"}]
+        support_region = bool({"nose", "mouth"} & set(applied_names))
+        # Do not generate a candidate from one isolated patch: at least one
+        # eye/brow region and a second central feature region must be stable.
+        if not eye_regions or not support_region:
+            return None, {
+                "candidate_ready": False,
+                "method": "regional_feature_candidate_skipped",
+                "reason": "Не прошли одновременно область глаз/бровей и носа/рта; кандидат не создавался.",
+                "pose_delta": pose_deltas,
+                "expression_delta": round(expression_delta, 4),
+                "regions": region_results,
+            }
+
+        output = Image.fromarray(current_rgb, mode="RGB")
+        buffer = io.BytesIO()
+        output.save(buffer, format="PNG", optimize=True)
+        output.close()
+        return buffer.getvalue(), {
+            "candidate_ready": True,
+            "promoted_to_final": False,
+            "method": "regional_piecewise_affine_candidate",
+            "regions_applied": applied_names,
+            "regions": region_results,
+            "pose_delta": pose_deltas,
+            "expression_delta": round(expression_delta, 4),
+            "note": "Диагностический кандидат. Финальная фотография не изменена; требуется визуальное одобрение перед включением в production.",
+        }
+    except Exception as exc:
+        return None, {
+            "candidate_ready": False,
+            "method": "regional_feature_candidate_skipped",
+            "reason": f"Региональный кандидат не создан из-за ошибки обработки: {type(exc).__name__}.",
+        }
+    finally:
+        if source is not None:
+            try:
+                source.close()
+            except Exception:
+                pass
+        if generated is not None:
+            try:
+                generated.close()
+            except Exception:
+                pass
+
 def restore_original_face_features_aligned(
     source_image_bytes: bytes,
     generated_image_bytes: bytes,
