@@ -52,6 +52,17 @@ from routers.create_studio_image_output import (
     apply_output_settings,
     validate_output_settings,
 )
+from routers.create_studio_face_lock import (
+    FaceLockError,
+    build_face_lock_assets,
+    restore_original_face,
+    restore_original_face_aligned,
+)
+from routers.create_studio_pose_matching import (
+    PoseMatchingError,
+    analyse_face_poses,
+    choose_best_source,
+)
 from routers.runpod_avatar import UNLIMITED_USER_IDS
 
 
@@ -108,6 +119,101 @@ FACE_IDENTITY_LOCK_PRIMARY_ONLY = """
 
 ОБЯЗАТЕЛЬНЫЙ ПРИОРИТЕТ — СОХРАНЕНИЕ ЛИЧНОСТИ. Изображение 1 — оригинальная фотография выбранного главного фото и абсолютный источник лица; изображение 2 — только сцена. Не копируй лицо или внешность людей со сцены. Сохрани лицо первого изображения максимально точно: овал, геометрию, пропорции, расстояние между глазами, форму глаз и век, брови, нос, губы, рот, скулы, челюсть, подбородок, уши, линию роста волос, возраст, тон и микротекстуру кожи, асимметрию и индивидуальные особенности. Не омолаживай, не старь, не приукрашивай, не стройни лицо, не симметризируй, не ретушируй, не разглаживай кожу и не меняй причёску. Не усредняй черты и не создавай нового человека. Меняй только позу, одежду и окружение по сцене; если сцена конфликтует с точным сходством, приоритет всегда у сохранения лица. Итог — естественная фотография.
 """.strip()
+
+FACE_MASKED_EDIT_INSTRUCTIONS = """
+ОБЯЗАТЕЛЬНЫЙ РЕЖИМ СОХРАНЕНИЯ ЛИЦА (МАСКА + ВОССТАНОВЛЕНИЕ ОРИГИНАЛА). Первое изображение — исходная фотография человека. Непрозрачная область маски защищает лицо: не меняй в ней форму и положение обеих бровей, глаза, веки, нос, губы, овал, кожу, отметины, возраст и естественную асимметрию. Не перемещай, не поворачивай и не масштабируй голову; сохрани исходный ракурс камеры и положение лица в кадре. Прозрачные области маски предназначены для редактирования: меняй одежду, аксессуары, тело ниже защищённой области, фон, реквизит и освещение в соответствии с последним изображением сцены. Дополнительный контактный лист, если он есть, только подтверждает реальные ракурсы того же человека. Ни в коем случае не копируй лицо человека со сцены. Сцена должна подстраиваться под зафиксированное исходное лицо и его положение, а не наоборот. Не выполняй beautification, ретушь или реконструкцию лица.
+""".strip()
+
+
+FACE_POSE_ADAPTIVE_PROMPT = """
+ПОДБОР ЛИЧНОСТИ И РАКУРСА. Первое изображение — лучший реальный оригинал этого человека, автоматически выбранный под ракурс конкретного шаблона. Второе изображение, если присутствует, — программный контактный лист остальных настоящих фотографий того же человека; используй его только как дополнительное подтверждение внешности, не усредняй разные кадры и не подменяй первое изображение. Последнее изображение — только ориентир для позы, направления головы и взгляда, одежды, реквизита, композиции, света и окружения; никогда не копируй оттуда лицо. Для этого шаблона нет достаточно близкого совпадения для хирургического пиксельного сохранения: не наклеивай фронтальное лицо на повернутую голову и не деформируй его сильным растягиванием. Естественно адаптируй ракурс в пределах, поддерживаемых реальными исходниками, сохраняя узнаваемые индивидуальные черты: форму обеих бровей, глаз и век, нос, губы, овал, уши, линию волос, возраст, микротекстуру кожи, асимметрию и отметины. Не усредняй лицо, не улучшай и не ретушируй его. Если точный угол не поддержан исходниками, предпочти наиболее узнаваемое естественное положение головы, а не точное копирование позы ценой изменения личности.
+""".strip()
+
+FACE_SCENE_NO_DETECTION_PROMPT = """
+Лицо человека на сцене не удалось надёжно измерить. Первое изображение — главный оригинал личности; второе, если есть, — только вспомогательный лист настоящих ракурсов; последнее — образец одежды, окружения, реквизита и композиции. Сохраняй естественную позу и узнаваемость человека по исходным фотографиям. Не копируй лицо со сцены и не придумывай неизвестный ракурс.
+""".strip()
+
+
+def _build_identity_contact_sheet(
+    sources: list[dict],
+    source_profiles: list[dict | None],
+    selected_index: int,
+) -> dict | None:
+    """Create a free face-focused sheet from the other original views."""
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+    remaining = [
+        (index, item, source_profiles[index])
+        for index, item in enumerate(sources)
+        if index != selected_index and source_profiles[index]
+    ][:3]
+    if not remaining:
+        return None
+
+    board_width = 1536
+    board_height = 1536
+    margin = 28
+    gutter = 20
+    cell_width = (board_width - margin * 2 - gutter) // 2
+    cell_height = (board_height - margin * 2 - gutter) // 2
+    board = Image.new("RGB", (board_width, board_height), (246, 246, 246))
+    draw = ImageDraw.Draw(board)
+    try:
+        font = ImageFont.load_default()
+    except Exception:
+        font = None
+
+    for slot, (source_index, source, profile) in enumerate(remaining):
+        image = None
+        try:
+            image = Image.open(io.BytesIO(source["data"]))
+            image = ImageOps.exif_transpose(image).convert("RGB")
+            image.load()
+            x, y, fw, fh = [int(value) for value in profile["face_bbox"]]
+            # Include hair, ears and upper shoulders, but make the face large
+            # enough to show real brow/eye/nose/mouth detail on the board.
+            left = max(0, int(x - 0.60 * fw))
+            top = max(0, int(y - 0.35 * fh))
+            right = min(image.width, int(x + 1.60 * fw))
+            bottom = min(image.height, int(y + 1.75 * fh))
+            crop = image.crop((left, top, max(left + 1, right), max(top + 1, bottom)))
+            crop.thumbnail((cell_width - 12, cell_height - 50), Image.Resampling.LANCZOS)
+            col = slot % 2
+            row = slot // 2
+            cell_x = margin + col * (cell_width + gutter)
+            cell_y = margin + row * (cell_height + gutter)
+            draw.rectangle((cell_x, cell_y, cell_x + cell_width, cell_y + cell_height), fill=(255, 255, 255), outline=(185, 185, 185), width=2)
+            draw.text((cell_x + 12, cell_y + 8), f"Additional original {source_index + 1}", fill=(30, 30, 30), font=font)
+            draw_x = cell_x + (cell_width - crop.width) // 2
+            draw_y = cell_y + 34 + (cell_height - 42 - crop.height) // 2
+            board.paste(crop, (draw_x, draw_y))
+            crop.close()
+        finally:
+            if image is not None:
+                image.close()
+
+    output = io.BytesIO()
+    board.save(output, format="JPEG", quality=90, optimize=True, subsampling=0)
+    board.close()
+    return {
+        "name": "additional-real-views-face-contact-sheet.jpg",
+        "mime": "image/jpeg",
+        "data": output.getvalue(),
+    }
+
+
+def _prompt_for_identity_match(match: dict, has_contact_sheet: bool) -> str:
+    match_class = str(match.get("match_class") or "BEST_AVAILABLE")
+    if match_class == "PIXEL_LOCK":
+        prompt = ""
+    elif match_class == "SCENE_FACE_NOT_DETECTED":
+        prompt = FACE_SCENE_NO_DETECTION_PROMPT
+    else:
+        prompt = FACE_POSE_ADAPTIVE_PROMPT
+    if prompt and not has_contact_sheet:
+        prompt += "\n\nДополнительного контактного листа нет; используй первое изображение как единственный реальный источник личности."
+    return prompt
+
 
 FACE_IDENTITY_REFERENCE_LOCK = """
 
@@ -1246,6 +1352,8 @@ def _reserve_direct_queue_series(
                 "quality": task["quality"],
                 "complexity": task["complexity"],
                 "direct_group_id": group_id,
+                "face_lock": task.get("face_lock"),
+                "identity_match": task.get("identity_match"),
             }
             db.add(GPTImageJob(
                 job_id=job_id,
@@ -1306,7 +1414,7 @@ async def enqueue_direct_gpt_image_series(
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
-    """Queue up to eight standard Images API edits for one character, idempotently."""
+    """Queue up to eight standard Images API edits with per-template pose matching."""
     if not os.getenv("OPENAI_API_KEY"):
         raise HTTPException(status_code=503, detail="OPENAI_API_KEY не настроен на сервере.")
     _check_consent(consent)
@@ -1321,8 +1429,8 @@ async def enqueue_direct_gpt_image_series(
             raise HTTPException(status_code=409, detail="Идентификатор серии уже принадлежит другому пользователю.")
         return _series_status_payload(db, existing)
 
-    if not source_files or len(source_files) > 2:
-        raise HTTPException(status_code=400, detail="Передайте главное оригинальное фото и, если есть, один лист дополнительных реальных ракурсов.")
+    if not source_files or len(source_files) > 4:
+        raise HTTPException(status_code=400, detail="Передайте от 1 до 4 отдельных оригинальных фотографий персонажа. Контактный лист Backend соберёт автоматически.")
     if not scene_files or len(scene_files) > MAX_DIRECT_JOBS_PER_SERIES:
         raise HTTPException(status_code=400, detail=f"На одного персонажа допускается от 1 до {MAX_DIRECT_JOBS_PER_SERIES} шаблонов.")
     if len(prompts_json) > 50_000:
@@ -1335,6 +1443,7 @@ async def enqueue_direct_gpt_image_series(
         raise HTTPException(status_code=400, detail="Количество промптов должно совпадать с количеством сцен.")
 
     sources = []
+    scenes = []
     total_bytes = 0
     for upload in source_files:
         if not upload.filename:
@@ -1342,38 +1451,126 @@ async def enqueue_direct_gpt_image_series(
         source = await _consume_upload(upload)
         total_bytes += len(source["data"])
         sources.append(source)
-    if total_bytes > MAX_DIRECT_SERIES_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Референсы превышают лимит размера серии. OpenAI ещё не вызывался.")
-
-    tasks = []
-    seen_ids = set()
-    for index, (spec, upload) in enumerate(zip(specs, scene_files)):
-        if not isinstance(spec, dict):
-            raise HTTPException(status_code=400, detail=f"Параметры задания {index + 1} имеют неверный формат.")
-        prompt = _check_prompt(spec.get("prompt", ""))
-        prompt += "\n\n" + (FACE_IDENTITY_LOCK_MULTIPLE_SOURCES if len(sources) >= 2 else FACE_IDENTITY_LOCK_PRIMARY_ONLY)
-        try:
-            settings = validate_output_settings(spec.get("settings", {}))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+    for upload in scene_files:
+        if not upload.filename:
+            raise HTTPException(status_code=400, detail="Не выбран файл сцены для одного из шаблонов.")
         scene = await _consume_upload(upload)
         total_bytes += len(scene["data"])
-        if total_bytes > MAX_DIRECT_SERIES_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail=f"Подготовленные референсы и сцены превышают {MAX_DIRECT_SERIES_UPLOAD_BYTES // (1024 * 1024)} МБ. OpenAI не вызывался.")
-        if sum(len(item["data"]) for item in (sources + [scene])) > MAX_IMAGE_BYTES:
-            raise HTTPException(status_code=413, detail=f"Изображения для шаблона {index + 1} превышают лимит OpenAI 80 МБ.")
-        task_id = str(spec.get("task_id") or uuid.uuid4().hex).strip()
-        if len(task_id) > 64 or not all(ch.isalnum() or ch in "-_" for ch in task_id) or task_id in seen_ids:
-            raise HTTPException(status_code=400, detail=f"Некорректный или повторяющийся ID задания {index + 1}.")
-        seen_ids.add(task_id)
-        tasks.append({
-            "task_id": task_id,
-            "prompt": prompt,
-            "settings": settings,
-            "quality": _quality_for_settings(settings),
-            "complexity": _complexity_for_settings(settings),
-            "images": sources + [scene],
-        })
+        scenes.append(scene)
+    if total_bytes > MAX_DIRECT_SERIES_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Исходные фотографии и сцены превышают лимит размера серии. OpenAI ещё не вызывался.")
+
+    # Analyse all reference photos and scenes before reserving funds or calling
+    # OpenAI. One Face Mesh graph is reused for this character's whole group.
+    try:
+        profiles = await asyncio.to_thread(analyse_face_poses, sources + scenes)
+    except PoseMatchingError as exc:
+        raise HTTPException(status_code=503, detail=f"Анализ ракурсов недоступен: {exc} OpenAI не вызывался.")
+    source_profiles = profiles[:len(sources)]
+    scene_profiles = profiles[len(sources):]
+    if not any(profile and int(profile.get("face_width_px", 0)) >= 64 for profile in source_profiles):
+        raise HTTPException(status_code=422, detail="Не удалось обнаружить лицо ни на одном исходном фото. Проверьте ориентацию и размер лиц; OpenAI не вызывался.")
+
+    try:
+        specs = [spec if isinstance(spec, dict) else None for spec in specs]
+        if any(spec is None for spec in specs):
+            raise HTTPException(status_code=400, detail="Параметры одного из заданий имеют неверный формат.")
+
+        tasks = []
+        seen_ids = set()
+        contact_sheet_cache: dict[int, dict | None] = {}
+        face_assets_cache: dict[int, object] = {}
+        for index, (spec, scene, target_profile) in enumerate(zip(specs, scenes, scene_profiles)):
+            prompt = _check_prompt(spec.get("prompt", ""))
+            try:
+                settings = validate_output_settings(spec.get("settings", {}))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+
+            identity_match = choose_best_source(source_profiles, target_profile, preferred_source_index=0)
+            selected_index = int(identity_match["source_index"])
+            selected_source = sources[selected_index]
+            if selected_index not in contact_sheet_cache:
+                contact_sheet_cache[selected_index] = _build_identity_contact_sheet(sources, source_profiles, selected_index)
+            contact_sheet = contact_sheet_cache[selected_index]
+
+            images = [selected_source]
+            if contact_sheet is not None:
+                images.append(contact_sheet)
+            images.append(scene)
+            if sum(len(item["data"]) for item in images) > MAX_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail=f"Изображения для шаблона {index + 1} превышают лимит OpenAI 80 МБ.")
+
+            face_lock_payload = None
+            if identity_match.get("face_lock"):
+                if selected_index not in face_assets_cache:
+                    try:
+                        face_assets_cache[selected_index] = await asyncio.to_thread(
+                            build_face_lock_assets,
+                            selected_source["data"],
+                            identity_match["source_pose"].get("face_bbox"),
+                        )
+                    except FaceLockError as exc:
+                        # If the strict pixel mask cannot be built, continue on
+                        # the guided path using the same real source, and clearly
+                        # mark that exact pixel preservation is unavailable.
+                        identity_match["face_lock"] = False
+                        identity_match["match_class"] = "CLOSE_GUIDED"
+                        identity_match["message"] = (
+                            f"Выбрано исходное фото №{selected_index + 1}, но маска точного сохранения не построена ({exc}). "
+                            "Генерация продолжится по лучшему реальному ракурсу; сходство нужно проверить."
+                        )
+                face_assets = face_assets_cache.get(selected_index)
+                if face_assets is not None and identity_match.get("face_lock"):
+                    face_lock_payload = {
+                        "version": "pose-matched-pixel-face-lock-v2",
+                        "mask_png_b64": base64.b64encode(face_assets.mask_png).decode("ascii"),
+                        "face_bbox": list(face_assets.face_bbox),
+                        "green_screen": bool(face_assets.green_screen),
+                        "source_pose": identity_match["source_pose"],
+                    }
+
+            prompt += "\n\n" + (FACE_IDENTITY_LOCK_MULTIPLE_SOURCES if contact_sheet is not None else FACE_IDENTITY_LOCK_PRIMARY_ONLY)
+            identity_prompt = _prompt_for_identity_match(identity_match, contact_sheet is not None)
+            if identity_prompt:
+                prompt += "\n\n" + identity_prompt
+            if face_lock_payload:
+                prompt += "\n\n" + FACE_MASKED_EDIT_INSTRUCTIONS
+
+            task_id = str(spec.get("task_id") or uuid.uuid4().hex).strip()
+            if len(task_id) > 64 or not all(ch.isalnum() or ch in "-_" for ch in task_id) or task_id in seen_ids:
+                raise HTTPException(status_code=400, detail=f"Некорректный или повторяющийся ID задания {index + 1}.")
+            seen_ids.add(task_id)
+
+            # Keep compact metadata in the persistent payload. The selected
+            # pose profile is retained for post-generation alignment; the UI
+            # gets a readable summary and measured deltas.
+            public_identity = {
+                "source_index": selected_index,
+                "source_name": selected_source["name"],
+                "match_class": identity_match["match_class"],
+                "face_lock": bool(face_lock_payload),
+                "deltas": identity_match.get("deltas"),
+                "score": identity_match.get("score"),
+                "message": identity_match["message"],
+            }
+            identity_payload = {
+                **public_identity,
+                "source_pose": identity_match.get("source_pose"),
+                "target_pose": identity_match.get("target_pose"),
+            }
+            tasks.append({
+                "task_id": task_id,
+                "prompt": prompt,
+                "settings": settings,
+                "quality": _quality_for_settings(settings),
+                "complexity": _complexity_for_settings(settings),
+                "images": images,
+                "face_lock": face_lock_payload,
+                "identity_match": identity_payload,
+            })
+    except PoseMatchingError as exc:
+        raise HTTPException(status_code=422, detail=f"Не удалось подобрать ракурс: {exc} OpenAI не вызывался.")
 
     tracker = _reserve_direct_queue_series(db, user_id, group_id, tasks)
     return _series_status_payload(db, tracker)
@@ -1811,6 +2008,53 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
 
         with open(raw_path, "rb") as handle:
             image_bytes = handle.read()
+
+        face_lock = payload.get("face_lock") or None
+        identity_match = payload.get("identity_match") or {}
+        face_lock_result = billing.get("face_lock_result")
+        if face_lock and not billing.get("face_lock_attempted"):
+            raw_images = payload.get("images") or []
+            if not raw_images:
+                raise RuntimeError("В задании отсутствует оригинал для восстановления защищённого лица.")
+            source_bytes = base64.b64decode(raw_images[0]["data"], validate=True)
+            source_pose = face_lock.get("source_pose") or identity_match.get("source_pose")
+            if source_pose:
+                composited, face_lock_result = restore_original_face_aligned(
+                    source_bytes,
+                    image_bytes,
+                    face_lock.get("face_bbox"),
+                    bool(face_lock.get("green_screen")),
+                    source_pose,
+                )
+            else:
+                # Backward compatibility for already-created legacy jobs.
+                composited = restore_original_face(
+                    source_bytes,
+                    image_bytes,
+                    face_lock.get("face_bbox"),
+                    bool(face_lock.get("green_screen")),
+                )
+                face_lock_result = {"applied": True, "method": "legacy_bbox_composite"}
+
+            # A failed geometric alignment is a review warning, not a reason to
+            # strand a paid image in FINALIZING or send another provider call.
+            if face_lock_result.get("applied"):
+                temp_face_path = raw_path + ".face.tmp"
+                with open(temp_face_path, "wb") as handle:
+                    handle.write(composited)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temp_face_path, raw_path)
+                image_bytes = composited
+                output_mime = "image/png"
+                row.output_mime = output_mime
+            billing["face_lock_attempted"] = True
+            billing["face_lock_composited"] = bool(face_lock_result.get("applied"))
+            billing["face_lock_result"] = face_lock_result
+            row.usage_data = json.dumps(billing, ensure_ascii=False)
+            row.updated_at = datetime.utcnow()
+            db.commit()
+
         settings = payload.get("settings")
         output_path = raw_path
         output_mime = row.output_mime or "image/png"
@@ -1831,6 +2075,20 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
             except Exception as export_exc:
                 print(f"Output export failed for {job_id}; preserving provider image: {type(export_exc).__name__}: {export_exc}")
 
+        output_info = dict(output_info or {})
+        if identity_match:
+            public_identity = {
+                key: identity_match.get(key)
+                for key in ("source_index", "source_name", "match_class", "face_lock", "deltas", "score", "message")
+                if key in identity_match
+            }
+            if face_lock_result is not None:
+                public_identity["face_lock_result"] = face_lock_result
+                if face_lock_result.get("applied"):
+                    public_identity["message"] = (public_identity.get("message") or "") + " Пиксели исходной области лица совмещены с результатом по ключевым точкам."
+                else:
+                    public_identity["message"] = (public_identity.get("message") or "") + " Маска использовалась при генерации, но точечное наложение оригинала пропущено, чтобы избежать эффекта наклейки: " + str(face_lock_result.get("reason") or "совмещение не прошло контроль")
+            output_info["identity_match"] = public_identity
         _finish_success(db, job_id, row.user_id, output_path, output_mime, billing, output_info=output_info)
         if output_path != raw_path and raw_path and os.path.exists(raw_path):
             try:
@@ -1900,6 +2158,12 @@ async def _process_one_job() -> bool:
             settings = payload.get("settings")
             quality = payload.get("quality", GPT_IMAGE_QUALITY)
             complexity = payload.get("complexity", GPT_IMAGE_COMPLEXITY)
+            face_lock = payload.get("face_lock") if row.job_kind == "template" else None
+            mask_data = None
+            if face_lock:
+                mask_data = base64.b64decode(face_lock.get("mask_png_b64", ""), validate=True)
+                if not mask_data.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise ValueError("Повреждена маска защиты лица. OpenAI не вызывался.")
             if not image_inputs:
                 raise ValueError("В задании нет исходных изображений.")
             row.status = "IN_PROGRESS"
@@ -1914,20 +2178,23 @@ async def _process_one_job() -> bool:
             return True
 
         try:
-            # Template requests keep all real source views first and the scene last.
-            # Derive output dimensions from the scene, not from the face references.
+            # For face-locked template edits, derive the output canvas from the
+            # primary portrait so the protected face region stays registered.
+            # The scene remains a reference for clothing/background/style only.
             quality = "max" if row.job_kind == "collage" else _quality_for_settings(settings)
             complexity = _complexity_for_settings(settings)
+            output_reference = image_inputs[0]["data"] if face_lock else image_inputs[-1]["data"]
             output_size = (
                 "3520x2352"
                 if row.job_kind == "collage"
-                else _output_size_for_settings(image_inputs[-1]["data"], settings)
+                else _output_size_for_settings(output_reference, settings)
             )
             provider_call_started = True
             result = await asyncio.to_thread(
                 call_openai,
                 prompt,
                 image_inputs=image_inputs,
+                mask_data=mask_data,
                 quality=quality,
                 complexity=complexity,
                 size=output_size,
@@ -2570,12 +2837,27 @@ def _series_status_payload(db: Session, batch_row: GPTImageBatch) -> dict:
             output_info = json.loads(row.output_info) if row.output_info else None
         except (TypeError, ValueError):
             output_info = None
+        identity_match = (output_info or {}).get("identity_match") if isinstance(output_info, dict) else None
+        if not identity_match and row.input_data:
+            try:
+                identity_match = json.loads(row.input_data).get("identity_match")
+            except (TypeError, ValueError, AttributeError):
+                identity_match = None
+        if isinstance(identity_match, dict):
+            identity_match = {
+                key: identity_match.get(key)
+                for key in ("source_index", "source_name", "match_class", "face_lock", "deltas", "score", "message", "face_lock_result")
+                if key in identity_match
+            }
+        else:
+            identity_match = None
         jobs.append({
             "task_id": job_id,
             "job_id": job_id,
             "status": row.status,
             "error": row.error,
             "output_info": output_info,
+            "identity_match": identity_match,
             "price_usd": round(float(row.price_usd or 0.0), 4) if row.usage_data else None,
             "provider_cost_usd": round(float(row.provider_cost_usd or 0.0), 6) if row.usage_data else None,
         })
@@ -2660,12 +2942,27 @@ async def gpt_image_job_status(
             output_info = json.loads(row.output_info)
         except (TypeError, ValueError):
             output_info = None
+    identity_match = (output_info or {}).get("identity_match") if isinstance(output_info, dict) else None
+    if not identity_match and row.input_data:
+        try:
+            identity_match = json.loads(row.input_data).get("identity_match")
+        except (TypeError, ValueError, AttributeError):
+            identity_match = None
+    if isinstance(identity_match, dict):
+        identity_match = {
+            key: identity_match.get(key)
+            for key in ("source_index", "source_name", "match_class", "face_lock", "deltas", "score", "message", "face_lock_result")
+            if key in identity_match
+        }
+    else:
+        identity_match = None
     return {
         "job_id": row.job_id,
         "status": row.status,
         "error": row.error,
         "detail": row.error,
         "output_info": output_info,
+        "identity_match": identity_match,
         "price_usd": round(float(row.price_usd or 0.0), 4) if row.usage_data else None,
         "provider_cost_usd": round(float(row.provider_cost_usd or 0.0), 6) if row.usage_data else None,
         "model": GPT_IMAGE_MODEL,
