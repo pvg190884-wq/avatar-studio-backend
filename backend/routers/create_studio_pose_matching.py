@@ -59,36 +59,14 @@ def _open_rgb(image_bytes: bytes) -> Image.Image:
 
 
 def _get_face_mesh():
-    # OpenCV is required for reliable 3D yaw/pitch estimation. Do not silently
-    # continue with roll-only matching: that could select the wrong source face.
-    try:
-        import cv2  # noqa: F401
-    except Exception as exc:
-        raise PoseMatchingError(
-            f"OpenCV недоступен ({type(exc).__name__}: {exc}). Проверьте backend/requirements.txt: "
-            "opencv-contrib-python==4.10.0.84. OpenAI не вызывался."
-        ) from exc
-
     try:
         import mediapipe as mp
+        face_mesh_api = mp.solutions.face_mesh
     except Exception as exc:  # deployment dependency guard
         raise PoseMatchingError(
-            f"MediaPipe не импортируется ({type(exc).__name__}: {exc}). Требуются Python 3.12 и "
-            "mediapipe==0.10.21. OpenAI не вызывался."
+            "На Backend недоступен MediaPipe Face Mesh. Установите зависимости из обновлённого backend/requirements.txt; "
+            "платные запросы не отправлялись."
         ) from exc
-
-    # This implementation intentionally uses the legacy FaceMesh Solutions API.
-    # MediaPipe 0.10.30+ removed mp.solutions from PyPI wheels, so detect that
-    # explicitly instead of returning an opaque ImportError/AttributeError.
-    face_mesh_api = getattr(getattr(mp, "solutions", None), "face_mesh", None)
-    if face_mesh_api is None:
-        version = getattr(mp, "__version__", "unknown")
-        raise PoseMatchingError(
-            f"Установлен MediaPipe {version}, в котором отсутствует mp.solutions.face_mesh. "
-            "Для текущего кода нужна версия mediapipe==0.10.21 и Python 3.12. "
-            "Обновите backend/requirements.txt и пересоберите Railway без кэша. OpenAI не вызывался."
-        )
-
     return face_mesh_api.FaceMesh(
         static_image_mode=True,
         max_num_faces=5,
@@ -240,19 +218,14 @@ def _prepare_detection_image(image_bytes: bytes):
     """Return (PIL image, full RGB, detection RGB) with EXIF already applied."""
     image = _open_rgb(image_bytes)
     try:
+        import cv2
         rgb = np.asarray(image, dtype=np.uint8)
         max_edge = 1600
         scale = min(1.0, max_edge / max(image.width, image.height))
         if scale < 1.0:
             detect_width = max(1, int(round(image.width * scale)))
             detect_height = max(1, int(round(image.height * scale)))
-            # PIL resizing avoids importing OpenCV before the runtime dependency
-            # check, so a missing cv2 package produces a precise diagnostic.
-            detect_image = image.resize((detect_width, detect_height), Image.Resampling.LANCZOS)
-            try:
-                detect_rgb = np.asarray(detect_image, dtype=np.uint8)
-            finally:
-                detect_image.close()
+            detect_rgb = cv2.resize(rgb, (detect_width, detect_height), interpolation=cv2.INTER_AREA)
         else:
             detect_rgb = rgb
         return image, rgb, detect_rgb
@@ -289,6 +262,219 @@ def _profile_with_mesh(image: Image.Image, detect_rgb: np.ndarray, face_mesh) ->
     return selected
 
 
+def _orientation_metrics(profile: dict[str, Any]) -> dict[str, Any]:
+    """Estimate whether the raster itself is upright using facial anatomy.
+
+    This is deliberately separate from PnP yaw/pitch: a portrait can be stored
+    sideways in its pixels with no EXIF tag, which makes the 3-D pose angles
+    meaningless until the raster is physically rotated.
+    """
+    points = profile.get("keypoints") or {}
+    required = ("33", "133", "263", "362", "1", "13", "14", "61", "291")
+    if any(key not in points for key in required):
+        return {
+            "eye_tilt_deg": None,
+            "eye_to_nose_ratio": None,
+            "nose_to_mouth_ratio": None,
+            "anatomy_upright": False,
+            "orientation_score": 1_000.0,
+        }
+
+    def xy(key: str) -> tuple[float, float]:
+        value = points[key]
+        return float(value[0]), float(value[1])
+
+    # Average both corners of each eye. This is less sensitive to one noisy
+    # landmark than using a single outer eye corner.
+    eye_left = tuple((a + b) / 2.0 for a, b in zip(xy("33"), xy("133")))
+    eye_right = tuple((a + b) / 2.0 for a, b in zip(xy("263"), xy("362")))
+    dx = eye_right[0] - eye_left[0]
+    dy = eye_right[1] - eye_left[1]
+    angle = math.degrees(math.atan2(dy, dx))
+    eye_tilt = abs(((angle + 90.0) % 180.0) - 90.0)
+
+    eye_mid_y = (eye_left[1] + eye_right[1]) / 2.0
+    nose_y = xy("1")[1]
+    mouth_y = sum(xy(key)[1] for key in ("13", "14", "61", "291")) / 4.0
+    face_height = max(float(profile.get("face_height_px", 1)), 1.0)
+    image_height = max(float(profile.get("image_height", 1)), 1.0)
+    # keypoints are normalized to the image; convert their vertical distances
+    # to face-height units so thresholds behave consistently across sizes.
+    normalizer = image_height / face_height
+    eye_to_nose = (nose_y - eye_mid_y) * normalizer
+    nose_to_mouth = (mouth_y - nose_y) * normalizer
+    anatomy_upright = eye_to_nose > 0.045 and nose_to_mouth > 0.015
+
+    face_aspect = float(profile.get("face_width_px", 1)) / max(float(profile.get("face_height_px", 1)), 1.0)
+    score = eye_tilt
+    score += max(0.0, 0.045 - eye_to_nose) * 260.0
+    score += max(0.0, 0.015 - nose_to_mouth) * 320.0
+    score += max(0.0, face_aspect - 1.12) * 18.0
+    score += max(0.0, 0.55 - float(profile.get("quality_score", 0.5))) * 8.0
+    return {
+        "eye_tilt_deg": round(float(eye_tilt), 2),
+        "eye_to_nose_ratio": round(float(eye_to_nose), 4),
+        "nose_to_mouth_ratio": round(float(nose_to_mouth), 4),
+        "anatomy_upright": bool(anatomy_upright),
+        "orientation_score": round(float(score), 3),
+    }
+
+
+def _orientation_needs_search(profile: dict[str, Any]) -> bool:
+    metrics = _orientation_metrics(profile)
+    eye_tilt = metrics.get("eye_tilt_deg")
+    face_aspect = float(profile.get("face_width_px", 1)) / max(float(profile.get("face_height_px", 1)), 1.0)
+    return (
+        eye_tilt is None
+        or float(eye_tilt) > 42.0
+        or not metrics.get("anatomy_upright", False)
+        or face_aspect > 1.30
+    )
+
+
+def _detection_rgb_for_image(image: Image.Image) -> np.ndarray:
+    import cv2
+
+    rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    max_edge = 1600
+    scale = min(1.0, max_edge / max(image.width, image.height))
+    if scale < 1.0:
+        width = max(1, int(round(image.width * scale)))
+        height = max(1, int(round(image.height * scale)))
+        return cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA)
+    return rgb
+
+
+def _profile_with_auto_orientation(image: Image.Image, detect_rgb: np.ndarray, face_mesh) -> dict[str, Any] | None:
+    """Try quarter-turns only when the pixels appear sideways/upside-down.
+
+    0/90/180/270 degree candidates are ranked by eye-line horizontality and
+    anatomical order (eyes -> nose -> mouth). No image is mirrored or warped.
+    """
+    initial = _profile_with_mesh(image, detect_rgb, face_mesh)
+    if initial is None:
+        initial_metrics = None
+        candidates: list[tuple[float, int, dict[str, Any]]] = []
+    else:
+        initial_metrics = _orientation_metrics(initial)
+        candidates = [(float(initial_metrics["orientation_score"]), 0, initial)]
+
+    if initial is not None and not _orientation_needs_search(initial):
+        initial.update({
+            **initial_metrics,
+            "orientation_rotation_ccw": 0,
+            "orientation_normalized": False,
+            "orientation_confidence": "high",
+        })
+        return initial
+
+    for rotation_ccw in (90, 180, 270):
+        rotated = image.rotate(rotation_ccw, resample=Image.Resampling.BICUBIC, expand=True)
+        try:
+            candidate_rgb = _detection_rgb_for_image(rotated)
+            candidate = _profile_with_mesh(rotated, candidate_rgb, face_mesh)
+            if candidate is None:
+                continue
+            metrics = _orientation_metrics(candidate)
+            candidate.update(metrics)
+            candidates.append((float(metrics["orientation_score"]), rotation_ccw, candidate))
+        finally:
+            rotated.close()
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    best_score, best_rotation, best_profile = candidates[0]
+    original_score = float(initial_metrics["orientation_score"]) if initial_metrics is not None else 1_000.0
+    score_gain = original_score - best_score
+    best_metrics = _orientation_metrics(best_profile)
+
+    # A wide bounding box can trigger the search even when the image is
+    # already upright (for example, a three-quarter/profile face). Keep that
+    # original when its eye line and anatomical ordering are already sound.
+    if (
+        best_rotation == 0
+        and best_metrics.get("anatomy_upright") is True
+        and best_metrics.get("eye_tilt_deg") is not None
+        and float(best_metrics["eye_tilt_deg"]) <= 35.0
+    ):
+        initial.update({
+            **best_metrics,
+            "orientation_rotation_ccw": 0,
+            "orientation_normalized": False,
+            "orientation_confidence": "high",
+        })
+        return initial
+
+    # Rotate only when there is a clear geometric win and the resulting
+    # candidate has a normal anatomical order. Otherwise keep the original
+    # pixels and make the uncertainty visible; do not guess. If the original
+    # orientation had no detectable face, a rotated candidate must still score
+    # well on its own before it can be accepted.
+    confident = (
+        best_rotation != 0
+        and (initial is None or score_gain >= 12.0)
+        and best_score <= 35.0
+        and best_metrics.get("anatomy_upright") is True
+        and best_metrics.get("eye_tilt_deg") is not None
+        and float(best_metrics["eye_tilt_deg"]) <= 35.0
+    )
+    if confident:
+        best_profile.update({
+            **best_metrics,
+            "orientation_rotation_ccw": int(best_rotation),
+            "orientation_normalized": True,
+            "orientation_confidence": "high" if best_score <= 22.0 else "medium",
+            "orientation_score_gain": round(float(score_gain), 3),
+        })
+        return best_profile
+
+    if initial is None:
+        return None
+    initial.update({
+        **(initial_metrics or {}),
+        "orientation_rotation_ccw": 0,
+        "orientation_normalized": False,
+        "orientation_confidence": "low",
+        "orientation_score_gain": round(float(score_gain), 3),
+        "orientation_warning": "Автоматический поворот неоднозначен; исходник оставлен без поворота.",
+    })
+    return initial
+
+
+def normalize_face_reference_bytes(image_bytes: bytes, rotation_ccw: int) -> tuple[bytes, bool]:
+    """Physically apply EXIF and detected quarter-turn to a selected reference.
+
+    Returns (bytes, changed). JPEG is used for rotated/EXIF-normalized inputs,
+    with high quality; unchanged images keep their original bytes and format.
+    """
+    rotation = int(rotation_ccw or 0) % 360
+    if rotation not in (0, 90, 180, 270):
+        raise PoseMatchingError("Недопустимый угол автоматической ориентации исходника.")
+
+    try:
+        raw = Image.open(io.BytesIO(image_bytes))
+        exif_orientation = raw.getexif().get(274, 1)
+        image = ImageOps.exif_transpose(raw).convert("RGB")
+        raw.close()
+        changed = rotation != 0 or exif_orientation not in (None, 1)
+        if not changed:
+            image.close()
+            return image_bytes, False
+        if rotation:
+            rotated = image.rotate(rotation, resample=Image.Resampling.BICUBIC, expand=True)
+            image.close()
+            image = rotated
+        output = io.BytesIO()
+        image.save(output, format="JPEG", quality=96, optimize=True, progressive=True)
+        image.close()
+        return output.getvalue(), True
+    except PoseMatchingError:
+        raise
+    except Exception as exc:
+        raise PoseMatchingError("Не удалось нормализовать ориентацию исходной фотографии.") from exc
+
+
 def analyse_face_pose(image_bytes: bytes) -> dict[str, Any] | None:
     """Analyse the largest visible face in one photo. Returns None if absent."""
     image, _rgb, detect_rgb = _prepare_detection_image(image_bytes)
@@ -303,10 +489,18 @@ def analyse_face_pose(image_bytes: bytes) -> dict[str, Any] | None:
         image.close()
 
 
-def analyse_face_poses(image_list: list[dict[str, Any]]) -> list[dict[str, Any] | None]:
-    """Analyse up to 12 references/scenes in one reusable CPU Face Mesh graph."""
+def analyse_face_poses(
+    image_list: list[dict[str, Any]],
+    auto_orient_first_n: int = 0,
+) -> list[dict[str, Any] | None]:
+    """Analyse references/scenes in one CPU graph; optionally normalize the first N references.
+
+    auto_orient_first_n is used for identity-source uploads only. Template scenes
+    are never automatically rotated because their composition is intentional.
+    """
     if not image_list:
         return []
+    auto_orient_first_n = max(0, min(int(auto_orient_first_n), len(image_list)))
     prepared = []
     try:
         for item in image_list:
@@ -314,19 +508,23 @@ def analyse_face_poses(image_list: list[dict[str, Any]]) -> list[dict[str, Any] 
             prepared.append((image, detect_rgb))
         results: list[dict[str, Any] | None] = []
         with _get_face_mesh() as face_mesh:
-            for image, detect_rgb in prepared:
-                results.append(_profile_with_mesh(image, detect_rgb, face_mesh))
+            for index, (image, detect_rgb) in enumerate(prepared):
+                if index < auto_orient_first_n:
+                    results.append(_profile_with_auto_orientation(image, detect_rgb, face_mesh))
+                else:
+                    profile = _profile_with_mesh(image, detect_rgb, face_mesh)
+                    if profile is not None:
+                        profile.update({
+                            "orientation_rotation_ccw": 0,
+                            "orientation_normalized": False,
+                            "orientation_confidence": "not_applicable",
+                        })
+                    results.append(profile)
         return results
     except PoseMatchingError:
         raise
-    except ImportError as exc:
-        raise PoseMatchingError(
-            f"Не удалось импортировать библиотеку анализа ракурсов ({type(exc).__name__}: {exc}). "
-            "Проверьте Python 3.12, mediapipe==0.10.21 и opencv-contrib-python==4.10.0.84. "
-            "OpenAI не вызывался."
-        ) from exc
     except Exception as exc:
-        raise PoseMatchingError(f"Не удалось измерить группу ракурсов: {type(exc).__name__}: {exc}.") from exc
+        raise PoseMatchingError(f"Не удалось измерить группу ракурсов: {type(exc).__name__}.") from exc
     finally:
         for image, _detect_rgb in prepared:
             try:
@@ -368,6 +566,11 @@ def _candidate_cost(profile: dict[str, Any], target: dict[str, Any], preferred: 
     )
     quality = float(profile.get("quality_score", 0.5))
     cost += max(0.0, 0.65 - quality) * 18.0
+    orientation_confidence = profile.get("orientation_confidence", "high")
+    if orientation_confidence == "low":
+        cost += 45.0  # prefer an equally useful source whose physical orientation is resolved
+    elif orientation_confidence == "medium":
+        cost += 5.0
     if preferred:
         cost -= 2.0  # keep the user's manually selected primary on close ties
     return max(0.0, cost), deltas
@@ -413,8 +616,11 @@ def choose_best_source(
         ranked.append((cost, index, profile, deltas))
     cost, selected_index, selected_profile, deltas = min(ranked, key=lambda item: item[0])
 
+    source_orientation_confidence = selected_profile.get("orientation_confidence", "high")
+    orientation_safe = source_orientation_confidence in {"high", "medium", "not_applicable"}
     surgical = (
-        deltas["yaw_deg"] is not None
+        orientation_safe
+        and deltas["yaw_deg"] is not None
         and deltas["pitch_deg"] is not None
         and deltas["roll_deg"] is not None
         and float(deltas["yaw_deg"]) <= 6.0
@@ -436,7 +642,8 @@ def choose_best_source(
     if surgical:
         match_class = "PIXEL_LOCK"
         face_lock = True
-        message = f"Автоподбор: фото №{selected_index + 1}; ракурс и выражение близки к шаблону. Включена маска FaceLock с проверкой совмещения."
+        orientation_note = " Исходник автоматически повёрнут и приведён к вертикальной ориентации." if selected_profile.get("orientation_normalized") else ""
+        message = f"Автоподбор: фото №{selected_index + 1}; ракурс и выражение близки к шаблону. Включена маска FaceLock с проверкой совмещения.{orientation_note}"
     elif close:
         match_class = "CLOSE_GUIDED"
         face_lock = False
@@ -445,6 +652,11 @@ def choose_best_source(
         match_class = "BEST_AVAILABLE"
         face_lock = False
         message = f"Автоподбор: выбрано лучшее доступное фото №{selected_index + 1}, но ракурс заметно отличается от шаблона. Генерация продолжится; хирургическое сохранение лица не гарантируется."
+    if selected_profile.get("orientation_normalized"):
+        rotation = int(selected_profile.get("orientation_rotation_ccw", 0) or 0)
+        message += f" Исходник автоматически повёрнут на {rotation}° против часовой стрелки и повторно проанализирован."
+    if source_orientation_confidence == "low":
+        message += " Ориентация исходника неоднозначна; проверьте фотографию вручную."
 
     return {
         "source_index": selected_index,
