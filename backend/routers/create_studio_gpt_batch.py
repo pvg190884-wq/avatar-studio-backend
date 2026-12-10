@@ -63,6 +63,7 @@ from routers.create_studio_pose_matching import (
     PoseMatchingError,
     analyse_face_poses,
     choose_best_source,
+    normalize_face_reference_bytes,
 )
 from routers.runpod_avatar import UNLIMITED_USER_IDS
 
@@ -1468,11 +1469,39 @@ async def enqueue_direct_gpt_image_series(
     # Analyse all reference photos and scenes before reserving funds or calling
     # OpenAI. One Face Mesh graph is reused for this character's whole group.
     try:
-        profiles = await asyncio.to_thread(analyse_face_poses, sources + scenes)
+        profiles = await asyncio.to_thread(
+            analyse_face_poses,
+            sources + scenes,
+            auto_orient_first_n=len(sources),
+        )
     except PoseMatchingError as exc:
         raise HTTPException(status_code=503, detail=f"Анализ ракурсов недоступен: {exc} OpenAI не вызывался.")
     source_profiles = profiles[:len(sources)]
     scene_profiles = profiles[len(sources):]
+
+    # Physically rotate identity references before contact-sheet creation,
+    # mask generation, diagnostics and the paid Images API call. EXIF-only
+    # transposition is insufficient for files whose pixels are already sideways.
+    try:
+        for source_index, (source, profile) in enumerate(zip(sources, source_profiles)):
+            if not profile:
+                continue
+            rotation_ccw = int(profile.get("orientation_rotation_ccw", 0) or 0)
+            normalized_bytes, changed = normalize_face_reference_bytes(source["data"], rotation_ccw)
+            original_name = source.get("name") or f"reference-{source_index + 1}.jpg"
+            profile["original_source_name"] = original_name
+            if changed:
+                source["data"] = normalized_bytes
+                source["mime"] = "image/jpeg"
+                source["original_name"] = original_name
+                source["name"] = f"{os.path.splitext(original_name)[0]}-upright.jpg"
+                profile["normalized_source_name"] = source["name"]
+                profile["orientation_applied_to_upload"] = True
+            else:
+                profile["normalized_source_name"] = original_name
+                profile["orientation_applied_to_upload"] = False
+    except PoseMatchingError as exc:
+        raise HTTPException(status_code=422, detail=f"Не удалось исправить ориентацию исходника: {exc} OpenAI не вызывался.")
     if not any(profile and int(profile.get("face_width_px", 0)) >= 64 for profile in source_profiles):
         raise HTTPException(status_code=422, detail="Не удалось обнаружить лицо ни на одном исходном фото. Проверьте ориентацию и размер лиц; OpenAI не вызывался.")
 
@@ -1575,11 +1604,15 @@ async def enqueue_direct_gpt_image_series(
             # gets a readable summary and measured deltas.
             public_identity = {
                 "source_index": selected_index,
-                "source_name": selected_source["name"],
+                "source_name": selected_source.get("original_name") or selected_source["name"],
+                "normalized_source_name": selected_source["name"],
                 "match_class": identity_match["match_class"],
                 "face_lock": bool(face_lock_payload),
                 "deltas": identity_match.get("deltas"),
                 "score": identity_match.get("score"),
+                "orientation_rotation_ccw": int(identity_match.get("source_pose", {}).get("orientation_rotation_ccw", 0) or 0),
+                "orientation_confidence": identity_match.get("source_pose", {}).get("orientation_confidence"),
+                "orientation_normalized": bool(identity_match.get("source_pose", {}).get("orientation_normalized")),
                 "message": identity_match["message"],
             }
             identity_payload = {
