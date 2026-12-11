@@ -361,11 +361,49 @@ def test_local_gaze_postprocess_moves_only_two_irises_toward_template():
     assert not changed[10:30, 10:30].any()
 
 
+def test_local_gaze_postprocess_uses_bounded_partial_step_for_moderately_large_shift():
+    from routers.create_studio_pose_matching import apply_local_iris_gaze_correction
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    # Reproduce the uploaded diagnostic's left-eye delta (-0.2117, +0.195).
+    # The correction must take a bounded partial step rather than reject all work.
+    target = _synthetic_local_gaze_profile(gaze_x=-0.2117, gaze_y=0.195)
+    original_bytes = _synthetic_eye_image(generated)
+    corrected_bytes, info = apply_local_iris_gaze_correction(original_bytes, generated, target)
+
+    assert info["applied"] is True
+    assert info["regions"] == 2
+    assert info["partial_step"] is True
+    assert info["correction_scale"] == pytest.approx(0.4, abs=0.001)
+    assert info["max_correction_scale"] == pytest.approx(0.4, abs=0.001)
+    assert info["requested_gaze_delta"]["left"]["x"] == pytest.approx(-0.2117, abs=0.01)
+    assert info["applied_gaze_delta"]["left"]["x"] == pytest.approx(-0.08468, abs=0.001)
+    assert info["applied_gaze_delta"]["left"]["y"] == pytest.approx(0.078, abs=0.001)
+    assert corrected_bytes != original_bytes
+
+
+def test_local_gaze_postprocess_never_moves_more_than_40_percent_in_one_pass():
+    from routers.create_studio_pose_matching import apply_local_iris_gaze_correction
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    target = _synthetic_local_gaze_profile(gaze_x=0.07, gaze_y=-0.08)
+    original_bytes = _synthetic_eye_image(generated)
+    corrected_bytes, info = apply_local_iris_gaze_correction(original_bytes, generated, target)
+
+    assert info["applied"] is True
+    assert info["correction_scale"] == pytest.approx(0.4, abs=0.001)
+    assert info["applied_gaze_delta"]["left"]["x"] == pytest.approx(0.028, abs=0.001)
+    assert info["applied_gaze_delta"]["left"]["y"] == pytest.approx(-0.032, abs=0.001)
+    assert corrected_bytes != original_bytes
+
+
 def test_local_gaze_postprocess_fails_closed_for_large_eye_shift():
     from routers.create_studio_pose_matching import apply_local_iris_gaze_correction
 
     generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
-    target = _synthetic_local_gaze_profile(gaze_x=0.25, gaze_y=0.0)
+    # An extreme request would require less than the 20% minimum viable
+    # fraction to remain inside the existing 0.16 horizontal safety envelope.
+    target = _synthetic_local_gaze_profile(gaze_x=1.0, gaze_y=0.0)
     original_bytes = _synthetic_eye_image(generated)
     corrected_bytes, info = apply_local_iris_gaze_correction(original_bytes, generated, target)
 
