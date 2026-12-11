@@ -65,6 +65,7 @@ from routers.create_studio_face_lock import (
 from routers.create_studio_pose_matching import (
     PoseMatchingError,
     analyse_face_poses,
+    add_local_iris_edit_windows,
     choose_best_source,
     normalize_face_reference_bytes,
     verify_normalized_face_references,
@@ -129,7 +130,7 @@ FACE_IDENTITY_LOCK_PRIMARY_ONLY = """
 """.strip()
 
 FACE_MASKED_EDIT_INSTRUCTIONS = """
-ОБЯЗАТЕЛЬНЫЙ РЕЖИМ СОХРАНЕНИЯ ЛИЦА (МАСКА + ВОССТАНОВЛЕНИЕ ОРИГИНАЛА). Первое изображение — исходная фотография человека. Непрозрачная область маски защищает лицо: не меняй в ней форму и положение обеих бровей, глаза, веки, нос, губы, овал, кожу, отметины, возраст и естественную асимметрию. Не перемещай, не поворачивай и не масштабируй голову; сохрани исходный ракурс камеры и положение лица в кадре. Прозрачные области маски предназначены для редактирования: меняй одежду, аксессуары, тело ниже защищённой области, фон, реквизит и освещение в соответствии с последним изображением сцены. Дополнительный контактный лист, если он есть, только подтверждает реальные ракурсы того же человека. Ни в коем случае не копируй лицо человека со сцены. Сцена должна подстраиваться под зафиксированное исходное лицо и его положение, а не наоборот. Не выполняй beautification, ретушь или реконструкцию лица.
+ОБЯЗАТЕЛЬНЫЙ РЕЖИМ СОХРАНЕНИЯ ЛИЦА (МАСКА + ВОССТАНОВЛЕНИЕ ОРИГИНАЛА). Первое изображение — исходная фотография человека. Непрозрачная область маски защищает лицо: не меняй форму и положение бровей, контур глаз, веки, нос, губы, овал, кожу, отметины, возраст и естественную асимметрию. Только если в маске специально открыты две маленькие области радужек, разрешена минимальная коррекция положения радужки/зрачка внутри существующего глазного отверстия; не меняй их цвет, размер, форму, белки глаз, веки или уголки. Не перемещай, не поворачивай и не масштабируй голову ради изменения взгляда; положение головы следует позе сцены, а глаза — направлению взгляда сцены. Все остальные непрозрачные области лица остаются защищёнными. Прозрачные области маски предназначены для редактирования: меняй одежду, аксессуары, тело ниже защищённой области, фон, реквизит и освещение в соответствии с последним изображением сцены. Дополнительный контактный лист, если он есть, только подтверждает реальные ракурсы того же человека. Ни в коем случае не копируй лицо человека со сцены. Сцена должна подстраиваться под зафиксированное исходное лицо и его положение, а не наоборот. Не выполняй beautification, ретушь или реконструкцию лица.
 """.strip()
 
 
@@ -158,7 +159,7 @@ FACE_GEOMETRY_PRESERVATION_PROMPT = """
 """.strip()
 
 FACE_HAIR_HEADWEAR_INTEGRATION_PROMPT = """
-ЕСТЕСТВЕННОЕ СОЕДИНЕНИЕ ВОЛОС И ГОЛОВНОГО УБОРА. Если в шаблоне есть шапка, кепка, берет или капюшон, подгони его под фактическую форму и размер головы ребёнка, а не увеличивай голову под головной убор. Головной убор должен быть детского размера: ширина лишь немного больше объёма головы вместе с волосами, макушка пропорциональна черепу, без чрезмерно высокой или широкой «надутой» формы. Нижний край естественно прилегает ко лбу по линии волос; не оставляй воздушный зазор и не опускай край на глаза. Ткань находится поверх волос в местах перекрытия, создаёт мягкую контактную тень и слегка сжимает волосы под краем. Волосы выходят только из-под открытых боковых и заднего краёв; никогда не прорастают сквозь вязку, ткань, помпон или верх макушки. Сохраняй исходный цвет, текстуру, кудри, косички, хвостики и пробор; не выдумывай новые пряди, не обрезай волосы резко и не прячь всю причёску ради шапки. Если головного убора нет в сцене, не добавляй его. Голова, головной убор, волосы, уши и шея должны выглядеть частью одного физически правдоподобного снимка.
+ЕСТЕСТВЕННОЕ СОЕДИНЕНИЕ ВОЛОС И ГОЛОВНОГО УБОРА. Если в шаблоне есть шапка, кепка, берет или капюшон, подгони его под фактическую форму и размер головы ребёнка, а не увеличивай голову под головной убор. Головной убор должен быть детского размера: ширина лишь немного больше объёма головы вместе с волосами, макушка пропорциональна черепу, без чрезмерно высокой или широкой «надутой» формы. Нижний край естественно прилегает ко лбу по линии волос; повторяет наклон головы, не съезжает назад и не выглядит надетым только на самую макушку. Не оставляй воздушный зазор и не опускай край на глаза. Ткань находится поверх волос в местах перекрытия, создаёт мягкую контактную тень и слегка сжимает волосы под краем. Волосы выходят только из-под открытых боковых и заднего краёв; никогда не прорастают сквозь вязку, ткань, помпон или верх макушки. Сохраняй исходный цвет, текстуру, кудри, косички, хвостики и пробор; не выдумывай новые пряди, не обрезай волосы резко и не прячь всю причёску ради шапки. Если головного убора нет в сцене, не добавляй его. Голова, головной убор, волосы, уши и шея должны выглядеть частью одного физически правдоподобного снимка.
 """.strip()
 
 FACE_HEAD_BODY_NATURALNESS_PROMPT = """
@@ -176,6 +177,11 @@ FACE_FRONTAL_IDENTITY_PROMPT = """
 
 FACE_PROFILE_LIMIT_PROMPT = """
 ПРОФИЛЬНЫЙ РЕЖИМ — ОГРАНИЧЕНИЕ РЕФЕРЕНСОВ. Используй боковой оригинал, если он приложен. Если бокового снимка нет, не выдумывай точную форму невидимой стороны лица и не меняй подтверждённые черты. Создай наиболее естественный достижимый боковой/трёхчетвертной ракурс по реальным исходникам; точное сходство невидимой стороны не гарантируется.
+""".strip()
+
+
+FACE_TEMPLATE_EXPRESSION_GAZE_PROMPT = """
+МИМИКА И ВЗГЛЯД. Все персонажи в шаблонах улыбаются: не делай нейтральное или серьёзное лицо. Если среди референсов есть кадр с улыбкой, используй именно его как основной ориентир мимики и индивидуального выражения; естественно согласуй интенсивность улыбки с улыбкой в шаблоне, не превращая её в гримасу. Если ни один референс не улыбается, воспроизведи естественную улыбку шаблона, сохраняя геометрию и индивидуальные черты ребёнка. Направление взгляда всегда бери из последнего изображения сцены: прямо, вверх, вниз, в сторону или по диагонали; не направляй глаза в объектив автоматически. Положение головы и направление глаз — разные параметры: голова повторяет поворот и наклон сцены, а радужки/зрачки направлены к той же видимой цели, что и в сцене. Если требуется коррекция, меняй только положение радужки/зрачка внутри существующего глазного отверстия; не меняй форму, размер, цвет глаз, веки, брови или геометрию лица. Если безопасная локальная коррекция невозможна, сохрани исходные глаза и сходство, не перестраивая всё лицо. Не деформируй щёки или рот ради улыбки.
 """.strip()
 
 
@@ -1303,6 +1309,7 @@ async def enqueue_gpt_image_job(
         prompt += "\n\n" + FACE_GEOMETRY_PRESERVATION_PROMPT
         prompt += "\n\n" + FACE_HEAD_BODY_NATURALNESS_PROMPT
         prompt += "\n\n" + FACE_HAIR_HEADWEAR_INTEGRATION_PROMPT
+        prompt += "\n\n" + FACE_TEMPLATE_EXPRESSION_GAZE_PROMPT
         images.append(await _consume_upload(reference))
         try:
             output_settings = validate_output_settings(settings)
@@ -1674,6 +1681,8 @@ async def enqueue_direct_gpt_image_series(
             # template in this character series. It does not alter model,
             # prompt, image inputs, queue concurrency, quality or billing.
             diagnostic_for_task = bool(face_diagnostics and index == 0)
+            face_mask_png_for_task = None
+            local_gaze_mask_info = {"applied": False, "regions": 0, "reason": "face_mask_not_used"}
             if use_face_mask or diagnostic_for_task:
                 if selected_index not in face_assets_cache:
                     try:
@@ -1704,18 +1713,42 @@ async def enqueue_direct_gpt_image_series(
                         if diagnostic_for_task:
                             diagnostic_mask_error = str(exc)
                 face_assets = face_assets_cache.get(selected_index)
+                face_mask_png_for_task = face_assets.mask_png if face_assets is not None else None
                 if face_assets is not None and use_face_mask:
+                    # Keep the complete face protected. When the measured gaze
+                    # differs slightly from the template, open only two tiny
+                    # iris-sized windows; if confidence/range checks fail, the
+                    # original full-face mask is retained unchanged.
+                    face_mask_png_for_task, local_gaze_mask_info = add_local_iris_edit_windows(
+                        face_mask_png_for_task,
+                        identity_match.get("source_pose"),
+                        identity_match.get("deltas") or {},
+                    )
+                    if local_gaze_mask_info.get("applied"):
+                        # Pixel/feature restoration would overwrite the new
+                        # iris position, so leave those two small areas to the
+                        # masked edit while all other face pixels remain locked.
+                        restore_original_pixels = False
+                        restore_face_features = False
+                        identity_match["pixel_restore"] = False
+                        identity_match["feature_restore"] = False
+                    identity_match["local_gaze_edit_mask_applied"] = bool(local_gaze_mask_info.get("applied"))
+                    identity_match["local_gaze_edit_mask_reason"] = local_gaze_mask_info.get("reason")
                     face_lock_payload = {
-                        "version": "pose-matched-mask-first-v3",
-                        "mask_png_b64": base64.b64encode(face_assets.mask_png).decode("ascii"),
+                        "version": "pose-matched-mask-first-v4-local-iris",
+                        "mask_png_b64": base64.b64encode(face_mask_png_for_task).decode("ascii"),
                         "face_bbox": list(face_assets.face_bbox),
                         "green_screen": bool(face_assets.green_screen),
                         "source_pose": identity_match["source_pose"],
                         "restore_original_pixels": bool(restore_original_pixels),
                         "restore_face_features": bool(restore_face_features),
+                        "local_gaze_edit_mask_applied": bool(local_gaze_mask_info.get("applied")),
+                        "local_gaze_edit_mask_reason": local_gaze_mask_info.get("reason"),
+                        "local_gaze_edit_regions": int(local_gaze_mask_info.get("regions", 0)),
                         "mode": (
                             "mask_and_pixel_restore" if restore_original_pixels
                             else "mask_and_feature_restore" if restore_face_features
+                            else "mask_only_local_iris" if local_gaze_mask_info.get("applied")
                             else "mask_only"
                         ),
                     }
@@ -1727,11 +1760,13 @@ async def enqueue_direct_gpt_image_series(
                 face_diagnostics_payload = {
                     "enabled": True,
                     "mask_png_b64": (
-                        base64.b64encode(face_assets.mask_png).decode("ascii")
+                        base64.b64encode(face_mask_png_for_task or face_assets.mask_png).decode("ascii")
                         if face_assets is not None else None
                     ),
                     "mask_error": diagnostic_mask_error,
                     "mask_sent_to_openai": bool(face_lock_payload),
+                    "local_gaze_edit_mask_applied": bool(local_gaze_mask_info.get("applied")),
+                    "local_gaze_edit_mask_reason": local_gaze_mask_info.get("reason"),
                 }
 
             prompt += "\n\n" + (FACE_IDENTITY_LOCK_MULTIPLE_SOURCES if contact_sheet is not None else FACE_IDENTITY_LOCK_PRIMARY_ONLY)
@@ -1756,8 +1791,9 @@ async def enqueue_direct_gpt_image_series(
                 prompt += "\n\n" + FACE_TEMPLATE_HEAD_POSE_PROMPT
                 prompt += "\n\n" + FACE_GEOMETRY_PRESERVATION_PROMPT
                 prompt += "\n\n" + FACE_HEAD_BODY_NATURALNESS_PROMPT
-            # These are retained in every mode, including masked frontal edits.
+            # Keep headwear integration and expression/gaze guidance in every mode.
             prompt += "\n\n" + FACE_HAIR_HEADWEAR_INTEGRATION_PROMPT
+            prompt += "\n\n" + FACE_TEMPLATE_EXPRESSION_GAZE_PROMPT
             if identity_match.get("pose_mode") == "FRONTAL":
                 prompt += "\n\n" + FACE_FRONTAL_IDENTITY_PROMPT
             elif identity_match.get("pose_mode") == "PROFILE":
@@ -1780,6 +1816,8 @@ async def enqueue_direct_gpt_image_series(
                 "face_mask_sent": bool(face_lock_payload),
                 "pixel_restore_enabled": bool(face_lock_payload and face_lock_payload.get("restore_original_pixels")),
                 "feature_restore_enabled": bool(face_lock_payload and face_lock_payload.get("restore_face_features")),
+                "local_gaze_edit_mask_applied": bool(local_gaze_mask_info.get("applied")),
+                "local_gaze_edit_mask_reason": local_gaze_mask_info.get("reason"),
                 "face_lock_skip_reason": identity_match.get("face_lock_skip_reason"),
                 "pose_transfer_required": bool(identity_match.get("pose_transfer_required")),
                 "pose_transfer_reason": identity_match.get("pose_transfer_reason"),
@@ -1788,6 +1826,14 @@ async def enqueue_direct_gpt_image_series(
                 "profile_reference_available": bool(identity_match.get("profile_reference_available")),
                 "deltas": identity_match.get("deltas"),
                 "score": identity_match.get("score"),
+                "smile_reference_available": bool(identity_match.get("smile_reference_available")),
+                "smile_priority_applied": bool(identity_match.get("smile_priority_applied")),
+                "target_smiling": bool(identity_match.get("target_smiling")),
+                "target_smile_detected_by_mesh": identity_match.get("target_smile_detected_by_mesh"),
+                "template_requires_smile": bool(identity_match.get("template_requires_smile")),
+                "selected_source_smiling": bool(identity_match.get("selected_source_smiling")),
+                "smile_selection_warning": identity_match.get("smile_selection_warning"),
+                "source_candidate_summary": identity_match.get("source_candidate_summary"),
                 "orientation_rotation_ccw": int(identity_match.get("source_pose", {}).get("orientation_rotation_ccw", 0) or 0),
                 "orientation_confidence": identity_match.get("source_pose", {}).get("orientation_confidence"),
                 "orientation_normalized": bool(identity_match.get("source_pose", {}).get("orientation_normalized")),
@@ -1800,15 +1846,16 @@ async def enqueue_direct_gpt_image_series(
                 "target_pose": identity_match.get("target_pose"),
                 "reference_orientation_audit": source_orientation_audit,
                 "head_pose_prompt_version": (
-                    "template-pose-transfer-v2" if identity_match.get("pose_transfer_required")
-                    else "template-pose-preserve-v1"
+                    "template-pose-transfer-v3-expression-gaze" if identity_match.get("pose_transfer_required")
+                    else "template-pose-preserve-v2-expression-gaze"
                 ),
+                "expression_gaze_prompt_version": "template-smile-priority-template-direction-local-iris-v2",
                 "pose_transfer_required": bool(identity_match.get("pose_transfer_required")),
                 "pose_transfer_reason": identity_match.get("pose_transfer_reason"),
                 "pose_mode": identity_match.get("pose_mode"),
                 "pose_mode_warning": identity_match.get("pose_mode_warning"),
                 "profile_reference_available": bool(identity_match.get("profile_reference_available")),
-                "headwear_prompt_version": "natural-headwear-fit-v2",
+                "headwear_prompt_version": "natural-headwear-fit-v3",
             }
             tasks.append({
                 "task_id": task_id,
@@ -2366,15 +2413,27 @@ def _save_face_diagnostic_bundle(
         "match_class": identity.get("match_class"),
         "identity_score": identity.get("score"),
         "pose_deltas": identity.get("deltas"),
+        "smile_reference_available": bool(identity.get("smile_reference_available")),
+        "smile_priority_applied": bool(identity.get("smile_priority_applied")),
+        "target_smiling": bool(identity.get("target_smiling")),
+        "target_smile_detected_by_mesh": identity.get("target_smile_detected_by_mesh"),
+        "template_requires_smile": bool(identity.get("template_requires_smile")),
+        "selected_source_smiling": bool(identity.get("selected_source_smiling")),
+        "smile_selection_warning": identity.get("smile_selection_warning"),
+        "source_candidate_summary": identity.get("source_candidate_summary"),
         "source_pose": identity.get("source_pose"),
         "target_pose": identity.get("target_pose"),
         "reference_orientation_audit": identity.get("reference_orientation_audit"),
         "head_pose_prompt_version": identity.get("head_pose_prompt_version"),
+        "expression_gaze_prompt_version": identity.get("expression_gaze_prompt_version"),
         "pose_transfer_required": bool(identity.get("pose_transfer_required")),
         "pose_transfer_reason": identity.get("pose_transfer_reason"),
         "headwear_prompt_version": identity.get("headwear_prompt_version"),
         "face_lock_sent_to_openai": bool((payload.get("face_lock") or {}).get("mask_png_b64")),
         "face_mask_mode": (payload.get("face_lock") or {}).get("mode"),
+        "local_gaze_edit_mask_applied": bool((payload.get("face_lock") or {}).get("local_gaze_edit_mask_applied", False)),
+        "local_gaze_edit_mask_reason": (payload.get("face_lock") or {}).get("local_gaze_edit_mask_reason"),
+        "local_gaze_edit_regions": int((payload.get("face_lock") or {}).get("local_gaze_edit_regions", 0)),
         "pixel_restore_enabled": bool((payload.get("face_lock") or {}).get("restore_original_pixels", False)),
         "feature_restore_enabled": bool((payload.get("face_lock") or {}).get("restore_face_features", False)),
         "face_lock_skip_reason": identity.get("face_lock_skip_reason"),
@@ -3302,6 +3361,7 @@ async def enqueue_gpt_image_series(
         prompt += "\n\n" + FACE_GEOMETRY_PRESERVATION_PROMPT
         prompt += "\n\n" + FACE_HEAD_BODY_NATURALNESS_PROMPT
         prompt += "\n\n" + FACE_HAIR_HEADWEAR_INTEGRATION_PROMPT
+        prompt += "\n\n" + FACE_TEMPLATE_EXPRESSION_GAZE_PROMPT
         try:
             settings = validate_output_settings(spec.get("settings", {}))
         except ValueError as exc:
