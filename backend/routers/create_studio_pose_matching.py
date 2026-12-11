@@ -1219,22 +1219,21 @@ def correct_generated_gaze_to_template(
     if not generated_profile:
         return image_bytes, {"attempted": True, "applied": False, "reason": "generated_face_not_detected", "regions": 0}
 
-    # Do not use a local eye correction to compensate for a materially different
-    # head pose. Head pose is already handled by Pose Transfer and must remain so.
+    # Iris-only correction is independent from head-pose transfer. A head-pose
+    # delta must not veto an eye-local adjustment: each iris is measured inside
+    # its own generated eye opening, the requested move is bounded, destinations
+    # must stay inside the eyelid contour, and the post-check below rolls back any
+    # change that fails to improve gaze or alters head geometry/expression.
+    # Keep head-pose deltas for diagnostics only; never use them as a pre-gate.
     pose_delta = _pose_deltas(generated_profile, target_profile)
-    for key, limit in (("yaw_deg", 18.0), ("pitch_deg", 18.0), ("roll_deg", 14.0)):
-        value = pose_delta.get(key)
-        if value is None or float(value) > limit:
-            return image_bytes, {
-                "attempted": True,
-                "applied": False,
-                "reason": f"generated_head_pose_not_close:{key}",
-                "regions": 0,
-                "head_pose_delta": pose_delta,
-            }
 
     corrected_bytes, info = apply_local_iris_gaze_correction(image_bytes, generated_profile, target_profile)
-    info = {"attempted": True, **info, "head_pose_delta": pose_delta}
+    info = {
+        "attempted": True,
+        **info,
+        "head_pose_delta": pose_delta,
+        "head_pose_gate": "diagnostic_only_for_iris_local_edit",
+    }
     if not info.get("applied"):
         return image_bytes, info
 
