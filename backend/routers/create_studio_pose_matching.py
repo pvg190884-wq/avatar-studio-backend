@@ -1318,7 +1318,13 @@ def correct_generated_gaze_to_template(
     image_bytes: bytes,
     target_profile: dict[str, Any] | None,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Conservatively align generated iris positions to the template, without another model call."""
+    """Align generated iris positions in up to two independently verified local passes.
+
+    Each pass is capped by apply_local_iris_gaze_correction (currently 0.40).
+    The second pass starts from the first accepted image/profile and moves only
+    toward the remaining template gaze delta. The best verified image is kept;
+    a rejected second pass never discards a successful first pass.
+    """
     if not target_profile:
         return image_bytes, {"attempted": False, "applied": False, "reason": "template_gaze_unavailable", "regions": 0}
     try:
@@ -1328,73 +1334,267 @@ def correct_generated_gaze_to_template(
     if not generated_profile:
         return image_bytes, {"attempted": True, "applied": False, "reason": "generated_face_not_detected", "regions": 0}
 
-    # Iris-only correction is independent from head-pose transfer. A head-pose
-    # delta must not veto an eye-local adjustment: each iris is measured inside
-    # its own generated eye opening, the requested move is bounded, destinations
-    # must stay inside the eyelid contour, and the post-check below rolls back any
-    # change that fails to improve gaze or alters head geometry/expression.
-    # Keep head-pose deltas for diagnostics only; never use them as a pre-gate.
+    # Iris-only correction is independent from head-pose transfer. Head pose is
+    # diagnostic only; the eye aperture, bounded step and verification decide.
     pose_delta = _pose_deltas(generated_profile, target_profile)
 
-    corrected_bytes, info = apply_local_iris_gaze_correction(image_bytes, generated_profile, target_profile)
-    info = {
+    def _gaze_error(profile: dict[str, Any] | None) -> float | None:
+        if not profile:
+            return None
+        values = (
+            target_profile.get("gaze_x"), target_profile.get("gaze_y"),
+            profile.get("gaze_x"), profile.get("gaze_y"),
+        )
+        if any(value is None for value in values):
+            return None
+        return math.hypot(
+            float(profile["gaze_x"]) - float(target_profile["gaze_x"]),
+            float(profile["gaze_y"]) - float(target_profile["gaze_y"]),
+        )
+
+    def _geometry_failure(candidate_profile: dict[str, Any] | None) -> str | None:
+        if not candidate_profile:
+            return "post_correction_face_check_failed"
+        geometry_checks = {
+            "yaw_deg": 1.25,
+            "pitch_deg": 1.25,
+            "roll_deg": 1.25,
+            "smile_score": 0.025,
+        }
+        for key, tolerance in geometry_checks.items():
+            before_value = generated_profile.get(key)
+            after_value = candidate_profile.get(key)
+            if before_value is not None and after_value is not None:
+                if abs(float(before_value) - float(after_value)) > tolerance:
+                    return f"post_correction_geometry_check_failed:{key}"
+        return None
+
+    before_error = _gaze_error(generated_profile)
+    first_bytes, first_apply_info = apply_local_iris_gaze_correction(
+        image_bytes, generated_profile, target_profile
+    )
+    first_pass = {
+        "pass": 1,
+        "apply_applied": bool(first_apply_info.get("applied")),
+        "accepted": False,
+        "correction_scale": first_apply_info.get("correction_scale"),
+        "reason": first_apply_info.get("reason"),
+    }
+    base_info = {
         "attempted": True,
-        **info,
+        **first_apply_info,
         "head_pose_delta": pose_delta,
         "head_pose_gate": "diagnostic_only_for_iris_local_edit",
+        "pass_count_attempted": 1,
+        "pass_count_accepted": 0,
+        "passes": [first_pass],
+        "gaze_error_before": round(before_error, 4) if before_error is not None else None,
+        "gaze_error_after": round(before_error, 4) if before_error is not None else None,
+        "gaze_error_after_first_pass": None,
+        "gaze_error_after_second_pass": None,
+        "second_pass_attempted": False,
+        "second_pass_applied": False,
+        "best_pass_retained": 0,
+        "nominal_cumulative_correction_scale": 0.0,
     }
-    if not info.get("applied"):
-        return image_bytes, info
+    if not first_apply_info.get("applied"):
+        return image_bytes, base_info
 
-    # Verify that the measured gaze actually moved closer and that the operation
-    # did not materially alter head pose or expression. Otherwise roll back.
     try:
-        corrected_profile = analyse_face_pose(corrected_bytes)
+        first_profile = analyse_face_pose(first_bytes)
     except Exception:
-        corrected_profile = None
-    if not corrected_profile:
-        return image_bytes, {**info, "applied": False, "reason": "post_correction_face_check_failed", "regions": 0}
-    target_gaze_x, target_gaze_y = target_profile.get("gaze_x"), target_profile.get("gaze_y")
-    before_gaze_x, before_gaze_y = generated_profile.get("gaze_x"), generated_profile.get("gaze_y")
-    after_gaze_x, after_gaze_y = corrected_profile.get("gaze_x"), corrected_profile.get("gaze_y")
-    if any(value is None for value in (target_gaze_x, target_gaze_y, before_gaze_x, before_gaze_y, after_gaze_x, after_gaze_y)):
-        return image_bytes, {**info, "applied": False, "reason": "post_correction_gaze_measurement_unavailable", "regions": 0}
-    before_error = math.hypot(float(before_gaze_x) - float(target_gaze_x), float(before_gaze_y) - float(target_gaze_y))
-    after_error = math.hypot(float(after_gaze_x) - float(target_gaze_x), float(after_gaze_y) - float(target_gaze_y))
-    geometry_checks = {
-        "yaw_deg": 1.25,
-        "pitch_deg": 1.25,
-        "roll_deg": 1.25,
-        "smile_score": 0.025,
-    }
-    for key, tolerance in geometry_checks.items():
-        a, b = generated_profile.get(key), corrected_profile.get(key)
-        if a is not None and b is not None and abs(float(a) - float(b)) > tolerance:
-            return image_bytes, {
-                **info,
-                "applied": False,
-                "reason": f"post_correction_geometry_check_failed:{key}",
-                "regions": 0,
-                "gaze_error_before": round(before_error, 4),
-                "gaze_error_after": round(after_error, 4),
-            }
-    if after_error >= before_error - 0.008:
+        first_profile = None
+    if not first_profile:
         return image_bytes, {
-            **info,
+            **base_info,
+            "applied": False,
+            "reason": "post_correction_face_check_failed",
+            "regions": 0,
+        }
+
+    first_geometry_failure = _geometry_failure(first_profile)
+    first_error = _gaze_error(first_profile)
+    if first_geometry_failure:
+        return image_bytes, {
+            **base_info,
+            "applied": False,
+            "reason": first_geometry_failure,
+            "regions": 0,
+            "gaze_error_after_first_pass": round(first_error, 4) if first_error is not None else None,
+        }
+    if before_error is None or first_error is None:
+        return image_bytes, {
+            **base_info,
+            "applied": False,
+            "reason": "post_correction_gaze_measurement_unavailable",
+            "regions": 0,
+        }
+    if first_error >= before_error - 0.008:
+        return image_bytes, {
+            **base_info,
             "applied": False,
             "reason": "post_correction_gaze_did_not_improve",
             "regions": 0,
-            "gaze_error_before": round(before_error, 4),
-            "gaze_error_after": round(after_error, 4),
+            "gaze_error_after_first_pass": round(first_error, 4),
         }
-    return corrected_bytes, {
-        **info,
-        "applied": True,
+
+    # The first pass is now a verified fallback. A second 0.40-limited pass is
+    # considered only if the independent post-analysis still reports a
+    # meaningful residual gaze error. This avoids over-editing when the global
+    # gaze metric is already within tolerance but local landmarks are noisy.
+    first_pass.update({
+        "accepted": True,
         "reason": "post_correction_checks_passed",
         "gaze_error_before": round(before_error, 4),
-        "gaze_error_after": round(after_error, 4),
+        "gaze_error_after": round(first_error, 4),
+    })
+    best_bytes = first_bytes
+    best_profile = first_profile
+    best_error = first_error
+    if best_error <= 0.008:
+        return best_bytes, {
+            **base_info,
+            **first_apply_info,
+            "attempted": True,
+            "applied": True,
+            "reason": "post_correction_checks_passed",
+            "pass_count_attempted": 1,
+            "pass_count_accepted": 1,
+            "passes": [first_pass],
+            "gaze_error_before": round(before_error, 4),
+            "gaze_error_after": round(best_error, 4),
+            "gaze_error_after_first_pass": round(best_error, 4),
+            "gaze_error_after_second_pass": None,
+            "second_pass_attempted": False,
+            "second_pass_applied": False,
+            "second_pass_reason": "global_gaze_error_within_tolerance",
+            "best_pass_retained": 1,
+            "nominal_cumulative_correction_scale": float(first_apply_info.get("correction_scale", 0.0)),
+        }
+    second_bytes, second_apply_info = apply_local_iris_gaze_correction(
+        best_bytes, best_profile, target_profile
+    )
+    second_pass = {
+        "pass": 2,
+        "apply_applied": bool(second_apply_info.get("applied")),
+        "accepted": False,
+        "correction_scale": second_apply_info.get("correction_scale"),
+        "reason": second_apply_info.get("reason"),
     }
+    pass_details = [first_pass, second_pass]
 
+    # If no safe residual move remains, retain the first pass. This is a normal
+    # completion, not a failure of the already accepted correction.
+    if not second_apply_info.get("applied"):
+        reason = (
+            "post_correction_checks_passed"
+            if second_apply_info.get("reason") == "gaze_already_close"
+            else "first_pass_retained_second_pass_not_applied"
+        )
+        return best_bytes, {
+            **base_info,
+            **first_apply_info,
+            "attempted": True,
+            "applied": True,
+            "reason": reason,
+            "pass_count_attempted": 2,
+            "pass_count_accepted": 1,
+            "passes": pass_details,
+            "gaze_error_before": round(before_error, 4),
+            "gaze_error_after": round(best_error, 4),
+            "gaze_error_after_first_pass": round(first_error, 4),
+            "gaze_error_after_second_pass": None,
+            "second_pass_attempted": True,
+            "second_pass_applied": False,
+            "second_pass_reason": second_apply_info.get("reason"),
+            "best_pass_retained": 1,
+            "nominal_cumulative_correction_scale": 0.40,
+        }
+
+    try:
+        second_profile = analyse_face_pose(second_bytes)
+    except Exception:
+        second_profile = None
+    second_failure = _geometry_failure(second_profile)
+    second_error = _gaze_error(second_profile)
+    if second_failure is None and (second_error is None or second_error >= best_error - 0.008):
+        second_failure = "post_correction_second_pass_did_not_improve"
+    if second_failure:
+        second_pass.update({
+            "reason": second_failure,
+            "gaze_error_before": round(best_error, 4),
+            "gaze_error_after": round(second_error, 4) if second_error is not None else None,
+        })
+        return best_bytes, {
+            **base_info,
+            **first_apply_info,
+            "attempted": True,
+            "applied": True,
+            "reason": "first_pass_retained_second_pass_verification_failed",
+            "pass_count_attempted": 2,
+            "pass_count_accepted": 1,
+            "passes": pass_details,
+            "gaze_error_before": round(before_error, 4),
+            "gaze_error_after": round(best_error, 4),
+            "gaze_error_after_first_pass": round(first_error, 4),
+            "gaze_error_after_second_pass": round(second_error, 4) if second_error is not None else None,
+            "second_pass_attempted": True,
+            "second_pass_applied": False,
+            "second_pass_reason": second_failure,
+            "best_pass_retained": 1,
+            "nominal_cumulative_correction_scale": 0.40,
+        }
+
+    second_pass.update({
+        "accepted": True,
+        "reason": "post_correction_checks_passed",
+        "gaze_error_before": round(best_error, 4),
+        "gaze_error_after": round(second_error, 4),
+    })
+    # Sum the two normalized per-eye deltas for a convenient cumulative record.
+    cumulative_delta: dict[str, dict[str, float]] = {}
+    first_delta = first_apply_info.get("applied_gaze_delta") or {}
+    second_delta = second_apply_info.get("applied_gaze_delta") or {}
+    for eye in ("left", "right"):
+        first_eye = first_delta.get(eye) or {}
+        second_eye = second_delta.get(eye) or {}
+        cumulative_delta[eye] = {
+            "x": round(float(first_eye.get("x", 0.0)) + float(second_eye.get("x", 0.0)), 4),
+            "y": round(float(first_eye.get("y", 0.0)) + float(second_eye.get("y", 0.0)), 4),
+        }
+
+    return second_bytes, {
+        **base_info,
+        **second_apply_info,
+        "attempted": True,
+        "applied": True,
+        "reason": "two_pass_checks_passed",
+        "pass_count_attempted": 2,
+        "pass_count_accepted": 2,
+        "passes": pass_details,
+        "gaze_error_before": round(before_error, 4),
+        "gaze_error_after": round(second_error, 4),
+        "gaze_error_after_first_pass": round(first_error, 4),
+        "gaze_error_after_second_pass": round(second_error, 4),
+        "second_pass_attempted": True,
+        "second_pass_applied": True,
+        "second_pass_reason": "post_correction_checks_passed",
+        "best_pass_retained": 2,
+        "correction_scale_first_pass": first_apply_info.get("correction_scale"),
+        "correction_scale_second_pass": second_apply_info.get("correction_scale"),
+        "correction_scales": [first_apply_info.get("correction_scale"), second_apply_info.get("correction_scale")],
+        "nominal_cumulative_correction_scale": 1.0 - (1.0 - float(first_apply_info.get("correction_scale", 0.0))) * (1.0 - float(second_apply_info.get("correction_scale", 0.0))),
+        "max_normalized_delta": first_apply_info.get("max_normalized_delta"),
+        "second_pass_max_normalized_delta": second_apply_info.get("max_normalized_delta"),
+        "requested_gaze_delta": first_apply_info.get("requested_gaze_delta"),
+        "second_pass_requested_gaze_delta": second_apply_info.get("requested_gaze_delta"),
+        "applied_gaze_delta": cumulative_delta,
+        "cumulative_applied_gaze_delta": cumulative_delta,
+        "first_pass_applied_gaze_delta": first_apply_info.get("applied_gaze_delta"),
+        "second_pass_applied_gaze_delta": second_apply_info.get("applied_gaze_delta"),
+        "first_pass_eyes": first_apply_info.get("eyes"),
+        "second_pass_eyes": second_apply_info.get("eyes"),
+    }
 def analyse_face_poses(
     image_list: list[dict[str, Any]],
     auto_orient_first_n: int = 0,
