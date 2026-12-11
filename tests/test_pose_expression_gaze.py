@@ -560,3 +560,62 @@ def test_local_gaze_rejects_destination_when_iris_centre_leaves_eye_aperture():
     assert corrected_bytes == original_bytes
     assert info["applied"] is False
     assert info["reason"] == "target_iris_center_outside_eye_aperture"
+
+
+def test_generated_gaze_wrapper_accepts_two_verified_bounded_passes(monkeypatch):
+    import routers.create_studio_pose_matching as pose_module
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    target = _synthetic_local_gaze_profile(gaze_x=0.07, gaze_y=-0.08)
+    # Each pass moves 40% of its remaining delta: 0 -> 0.028 -> 0.0448.
+    after_first = _synthetic_local_gaze_profile(gaze_x=0.028, gaze_y=-0.032)
+    after_second = _synthetic_local_gaze_profile(gaze_x=0.0448, gaze_y=-0.0512)
+    checked_profiles = iter((generated, after_first, after_second))
+    monkeypatch.setattr(pose_module, "analyse_face_pose", lambda _image: next(checked_profiles))
+    original_bytes = _synthetic_eye_image(generated)
+
+    corrected_bytes, info = pose_module.correct_generated_gaze_to_template(original_bytes, target)
+
+    assert corrected_bytes != original_bytes
+    assert info["attempted"] is True
+    assert info["applied"] is True
+    assert info["reason"] == "two_pass_checks_passed"
+    assert info["pass_count_attempted"] == 2
+    assert info["pass_count_accepted"] == 2
+    assert info["second_pass_attempted"] is True
+    assert info["second_pass_applied"] is True
+    assert info["correction_scales"] == pytest.approx([0.4, 0.4], abs=0.001)
+    assert info["nominal_cumulative_correction_scale"] == pytest.approx(0.64, abs=0.001)
+    assert info["gaze_error_after_first_pass"] > info["gaze_error_after_second_pass"]
+    assert info["gaze_error_after"] == pytest.approx(info["gaze_error_after_second_pass"], abs=0.0001)
+    assert [item["accepted"] for item in info["passes"]] == [True, True]
+
+
+def test_generated_gaze_wrapper_keeps_first_pass_when_second_pass_fails_verification(monkeypatch):
+    import routers.create_studio_pose_matching as pose_module
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    target = _synthetic_local_gaze_profile(gaze_x=0.07, gaze_y=-0.08)
+    after_first = _synthetic_local_gaze_profile(gaze_x=0.028, gaze_y=-0.032)
+    # The second edit is simulated as producing no further measurable improvement.
+    checked_profiles = iter((generated, after_first, after_first))
+    monkeypatch.setattr(pose_module, "analyse_face_pose", lambda _image: next(checked_profiles))
+    original_bytes = _synthetic_eye_image(generated)
+    expected_first_pass, first_info = pose_module.apply_local_iris_gaze_correction(
+        original_bytes, generated, target
+    )
+    assert first_info["applied"] is True
+
+    returned_bytes, info = pose_module.correct_generated_gaze_to_template(original_bytes, target)
+
+    assert returned_bytes == expected_first_pass
+    assert info["applied"] is True
+    assert info["reason"] == "first_pass_retained_second_pass_verification_failed"
+    assert info["pass_count_attempted"] == 2
+    assert info["pass_count_accepted"] == 1
+    assert info["second_pass_attempted"] is True
+    assert info["second_pass_applied"] is False
+    assert info["best_pass_retained"] == 1
+    assert info["gaze_error_after"] == pytest.approx(info["gaze_error_after_first_pass"], abs=0.0001)
+    assert info["passes"][0]["accepted"] is True
+    assert info["passes"][1]["accepted"] is False
