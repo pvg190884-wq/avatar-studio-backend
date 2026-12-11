@@ -65,8 +65,6 @@ from routers.create_studio_face_lock import (
 from routers.create_studio_pose_matching import (
     PoseMatchingError,
     analyse_face_poses,
-    add_local_iris_edit_windows,
-    correct_generated_gaze_to_template,
     choose_best_source,
     normalize_face_reference_bytes,
     verify_normalized_face_references,
@@ -182,7 +180,7 @@ FACE_PROFILE_LIMIT_PROMPT = """
 
 
 FACE_TEMPLATE_EXPRESSION_GAZE_PROMPT = """
-МИМИКА И ВЗГЛЯД. Все персонажи в шаблонах улыбаются: не делай нейтральное или серьёзное лицо. Если среди референсов есть кадр с улыбкой, используй именно его как основной ориентир мимики и индивидуального выражения; естественно согласуй интенсивность улыбки с улыбкой в шаблоне, не превращая её в гримасу. Если ни один референс не улыбается, воспроизведи естественную улыбку шаблона, сохраняя геометрию и индивидуальные черты ребёнка. Направление взгляда всегда бери из последнего изображения сцены: прямо, вверх, вниз, в сторону или по диагонали; не направляй глаза в объектив автоматически. Положение головы и направление глаз — разные параметры: голова повторяет поворот и наклон сцены, а радужки/зрачки направлены к той же видимой цели, что и в сцене. Если требуется коррекция, меняй только положение радужки/зрачка внутри существующего глазного отверстия; не меняй форму, размер, цвет глаз, веки, брови или геометрию лица. Если безопасная локальная коррекция невозможна, сохрани исходные глаза и сходство, не перестраивая всё лицо. Не деформируй щёки или рот ради улыбки.
+МИМИКА И ВЗГЛЯД. Все персонажи в шаблонах улыбаются: не делай нейтральное или серьёзное лицо. Если среди референсов есть кадр с улыбкой, используй именно его как основной ориентир мимики и индивидуального выражения; естественно согласуй интенсивность улыбки с улыбкой в шаблоне, не превращая её в гримасу. Если ни один референс не улыбается, воспроизведи естественную улыбку шаблона, сохраняя геометрию и индивидуальные черты ребёнка. Направление взгляда всегда бери из последнего изображения сцены: прямо, вверх, вниз, в сторону или по диагонали; не направляй глаза в объектив автоматически. Положение головы и направление взгляда — разные параметры: голова повторяет поворот и наклон сцены, а оба глаза естественно смотрят на ту же видимую цель, что и персонаж в шаблоне. Сохраняй естественный объём глаз, посадку глазниц, форму радужек, зрачков и век; не делай глаза утопленными, плоскими, чрезмерно контрастными или искусственно симметричными. Не выполняй отдельную локальную перестановку, подмену, инпейтинг или пиксельное перемещение радужек/зрачков: глаза должны оставаться естественной частью цельного сгенерированного лица. Если точное направление взгляда конфликтует с естественной анатомией или сходством, приоритет — естественные глаза и узнаваемость ребёнка. Не деформируй щёки или рот ради улыбки.
 """.strip()
 
 
@@ -1716,27 +1714,17 @@ async def enqueue_direct_gpt_image_series(
                 face_assets = face_assets_cache.get(selected_index)
                 face_mask_png_for_task = face_assets.mask_png if face_assets is not None else None
                 if face_assets is not None and use_face_mask:
-                    # Keep the complete face protected. When the measured gaze
-                    # differs slightly from the template, open only two tiny
-                    # iris-sized windows; if confidence/range checks fail, the
-                    # original full-face mask is retained unchanged.
-                    face_mask_png_for_task, local_gaze_mask_info = add_local_iris_edit_windows(
-                        face_mask_png_for_task,
-                        identity_match.get("source_pose"),
-                        identity_match.get("deltas") or {},
-                    )
-                    if local_gaze_mask_info.get("applied"):
-                        # Pixel/feature restoration would overwrite the new
-                        # iris position, so leave those two small areas to the
-                        # masked edit while all other face pixels remain locked.
-                        restore_original_pixels = False
-                        restore_face_features = False
-                        identity_match["pixel_restore"] = False
-                        identity_match["feature_restore"] = False
-                    identity_match["local_gaze_edit_mask_applied"] = bool(local_gaze_mask_info.get("applied"))
-                    identity_match["local_gaze_edit_mask_reason"] = local_gaze_mask_info.get("reason")
+                    # Iris/cornea local editing has been rolled back. Keep the
+                    # original full-face protection mask byte-for-byte intact.
+                    local_gaze_mask_info = {
+                        "applied": False,
+                        "regions": 0,
+                        "reason": "disabled_to_preserve_natural_eye_rendering",
+                    }
+                    identity_match["local_gaze_edit_mask_applied"] = False
+                    identity_match["local_gaze_edit_mask_reason"] = local_gaze_mask_info["reason"]
                     face_lock_payload = {
-                        "version": "pose-matched-mask-first-v4-local-iris",
+                        "version": "pose-matched-mask-first-v5-full-face-no-iris-edit",
                         "mask_png_b64": base64.b64encode(face_mask_png_for_task).decode("ascii"),
                         "face_bbox": list(face_assets.face_bbox),
                         "green_screen": bool(face_assets.green_screen),
@@ -1749,7 +1737,6 @@ async def enqueue_direct_gpt_image_series(
                         "mode": (
                             "mask_and_pixel_restore" if restore_original_pixels
                             else "mask_and_feature_restore" if restore_face_features
-                            else "mask_only_local_iris" if local_gaze_mask_info.get("applied")
                             else "mask_only"
                         ),
                     }
@@ -1847,10 +1834,10 @@ async def enqueue_direct_gpt_image_series(
                 "target_pose": identity_match.get("target_pose"),
                 "reference_orientation_audit": source_orientation_audit,
                 "head_pose_prompt_version": (
-                    "template-pose-transfer-v3-expression-gaze" if identity_match.get("pose_transfer_required")
-                    else "template-pose-preserve-v2-expression-gaze"
+                    "template-pose-transfer-v4-natural-gaze" if identity_match.get("pose_transfer_required")
+                    else "template-pose-preserve-v3-natural-gaze"
                 ),
-                "expression_gaze_prompt_version": "template-smile-priority-template-direction-local-iris-v2",
+                "expression_gaze_prompt_version": "template-smile-priority-natural-template-gaze-no-iris-postprocess-v1",
                 "pose_transfer_required": bool(identity_match.get("pose_transfer_required")),
                 "pose_transfer_reason": identity_match.get("pose_transfer_reason"),
                 "pose_mode": identity_match.get("pose_mode"),
@@ -2595,38 +2582,17 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
             row.updated_at = datetime.utcnow()
             db.commit()
 
-        # If the whole-face mask was intentionally omitted for pose transfer,
-        # correct only the two iris regions after generation. This is local CPU
-        # post-processing: it does not call OpenAI again and never changes head pose.
-        local_gaze_correction = None
-        if (
-            not face_lock
-            and identity_match.get("target_pose")
-            and not billing.get("local_gaze_correction_attempted")
-        ):
-            corrected_bytes, local_gaze_correction = correct_generated_gaze_to_template(
-                image_bytes,
-                identity_match.get("target_pose"),
-            )
-            billing["local_gaze_correction_attempted"] = True
-            billing["local_gaze_correction"] = local_gaze_correction
-            identity_match["local_gaze_correction"] = local_gaze_correction
-            payload["identity_match"] = identity_match
-            if local_gaze_correction.get("applied"):
-                temp_gaze_path = raw_path + ".gaze.tmp"
-                with open(temp_gaze_path, "wb") as handle:
-                    handle.write(corrected_bytes)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(temp_gaze_path, raw_path)
-                image_bytes = corrected_bytes
-                output_mime = "image/png"
-                row.output_mime = output_mime
-            row.usage_data = json.dumps(billing, ensure_ascii=False)
-            row.updated_at = datetime.utcnow()
-            db.commit()
-        elif billing.get("local_gaze_correction"):
-            local_gaze_correction = billing.get("local_gaze_correction")
+        # Local iris/cornea pixel manipulation was rolled back because it
+        # produced unnatural eye depth. Keep the provider/FaceLock image as-is;
+        # gaze direction is conveyed only by the natural template prompt.
+        local_gaze_correction = {
+            "enabled": False,
+            "attempted": False,
+            "applied": False,
+            "reason": "disabled_to_preserve_natural_eye_rendering",
+            "regions": 0,
+        }
+        if identity_match:
             identity_match["local_gaze_correction"] = local_gaze_correction
             payload["identity_match"] = identity_match
 
