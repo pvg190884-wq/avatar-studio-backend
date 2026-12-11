@@ -1008,6 +1008,285 @@ def analyse_face_pose(image_bytes: bytes) -> dict[str, Any] | None:
         image.close()
 
 
+
+def _eye_gaze_measurements(profile: dict[str, Any] | None) -> dict[str, dict[str, Any]] | None:
+    """Measure each iris in its own eye opening, using the same normalized axes as FaceMesh gaze metrics."""
+    if not profile:
+        return None
+    try:
+        width = int(profile.get("image_width") or 0)
+        height = int(profile.get("image_height") or 0)
+        keypoints = profile.get("keypoints") or {}
+        iris_regions = profile.get("iris_regions") or {}
+        if width < 160 or height < 160:
+            return None
+        if int(profile.get("face_width_px") or 0) < 110 or int(profile.get("face_height_px") or 0) < 110:
+            return None
+        if float(profile.get("quality_score", 0.0) or 0.0) < 0.20:
+            return None
+        specs = {
+            "left": {
+                "corners": ("33", "133"), "top": "159", "bottom": "145",
+                "contour": (33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7),
+            },
+            "right": {
+                "corners": ("263", "362"), "top": "386", "bottom": "374",
+                "contour": (263, 466, 388, 387, 386, 385, 384, 398, 362, 382, 381, 380, 374, 373, 390, 249),
+            },
+        }
+        result: dict[str, dict[str, Any]] = {}
+        for name, spec in specs.items():
+            region = iris_regions.get(name) or {}
+            center = region.get("center") or []
+            point_ids = (*spec["corners"], spec["top"], spec["bottom"])
+            if len(center) != 2 or any(pid not in keypoints for pid in point_ids):
+                return None
+            if any(str(pid) not in keypoints for pid in spec["contour"]):
+                return None
+            iris_x, iris_y = float(center[0]) * width, float(center[1]) * height
+            corner_a = keypoints[spec["corners"][0]]
+            corner_b = keypoints[spec["corners"][1]]
+            eye_top = keypoints[spec["top"]]
+            eye_bottom = keypoints[spec["bottom"]]
+            ax, ay = float(corner_a[0]) * width, float(corner_a[1]) * height
+            bx, by = float(corner_b[0]) * width, float(corner_b[1]) * height
+            tx, ty = float(eye_top[0]) * width, float(eye_top[1]) * height
+            dx, dy = float(eye_bottom[0]) * width, float(eye_bottom[1]) * height
+            eye_width = abs(bx - ax)
+            eye_height = abs(dy - ty)
+            if eye_width < 14.0 or eye_height < 5.5:
+                return None
+            eye_mid_x = (ax + bx) / 2.0
+            eye_mid_y = (ty + dy) / 2.0
+            gaze_x = (iris_x - eye_mid_x) / eye_width
+            gaze_y = (iris_y - eye_mid_y) / eye_height
+            rx = float(region.get("radius_x") or 0.0) * width
+            ry = float(region.get("radius_y") or 0.0) * height
+            if not (math.isfinite(gaze_x) and math.isfinite(gaze_y) and rx >= 2.0 and ry >= 1.5):
+                return None
+            contour = [
+                [int(round(float(keypoints[str(pid)][0]) * width)), int(round(float(keypoints[str(pid)][1]) * height))]
+                for pid in spec["contour"]
+            ]
+            result[name] = {
+                "center": (iris_x, iris_y),
+                "eye_mid": (eye_mid_x, eye_mid_y),
+                "eye_width": eye_width,
+                "eye_height": eye_height,
+                "gaze_x": gaze_x,
+                "gaze_y": gaze_y,
+                "radius_x": rx,
+                "radius_y": ry,
+                "contour": contour,
+            }
+        return result
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return None
+
+
+def apply_local_iris_gaze_correction(
+    image_bytes: bytes,
+    generated_profile: dict[str, Any] | None,
+    target_profile: dict[str, Any] | None,
+    *,
+    min_delta: float = 0.035,
+    max_horizontal_delta: float = 0.16,
+    max_vertical_delta: float = 0.22,
+) -> tuple[bytes, dict[str, Any]]:
+    """Move only iris/pupil pixels a small, measured distance toward the template gaze.
+
+    This is a post-generation pixel operation, not another model call. It fails
+    closed unless both eyes are measurable and both destinations stay inside
+    their existing eye openings. The surrounding face geometry is never warped.
+    """
+    before = _eye_gaze_measurements(generated_profile)
+    target = _eye_gaze_measurements(target_profile)
+    if before is None or target is None:
+        return image_bytes, {"applied": False, "reason": "eye_landmarks_unavailable", "regions": 0}
+
+    deltas: dict[str, tuple[float, float]] = {}
+    max_error = 0.0
+    any_needed = False
+    for name in ("left", "right"):
+        dx = float(target[name]["gaze_x"]) - float(before[name]["gaze_x"])
+        dy = float(target[name]["gaze_y"]) - float(before[name]["gaze_y"])
+        deltas[name] = (dx, dy)
+        max_error = max(max_error, math.hypot(dx, dy))
+        any_needed = any_needed or max(abs(dx), abs(dy)) >= float(min_delta)
+        if abs(dx) > float(max_horizontal_delta) or abs(dy) > float(max_vertical_delta):
+            return image_bytes, {
+                "applied": False,
+                "reason": "gaze_delta_outside_safe_local_range",
+                "regions": 0,
+                "gaze_delta": {eye: {"x": round(v[0], 4), "y": round(v[1], 4)} for eye, v in deltas.items()},
+            }
+    if not any_needed:
+        return image_bytes, {"applied": False, "reason": "gaze_already_close", "regions": 0, "max_delta": round(max_error, 4)}
+
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(io.BytesIO(image_bytes)) as opened:
+            rgb = np.asarray(opened.convert("RGB"), dtype=np.uint8)
+        height, width = rgb.shape[:2]
+        if width != int(generated_profile.get("image_width") or 0) or height != int(generated_profile.get("image_height") or 0):
+            return image_bytes, {"applied": False, "reason": "generated_profile_size_mismatch", "regions": 0}
+        original = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        working = original.copy()
+        eye_details = {}
+        plans = []
+
+        for name in ("left", "right"):
+            eye = before[name]
+            target_eye = target[name]
+            dx_norm, dy_norm = deltas[name]
+            dx_px = dx_norm * float(eye["eye_width"])
+            dy_px = dy_norm * float(eye["eye_height"])
+            old_x, old_y = eye["center"]
+            new_x, new_y = old_x + dx_px, old_y + dy_px
+            rx = max(3, int(round(float(eye["radius_x"]) * 1.18)))
+            ry = max(2, int(round(float(eye["radius_y"]) * 1.18)))
+            contour = np.asarray(eye["contour"], dtype=np.int32)
+            if contour.ndim != 2 or contour.shape[0] < 8:
+                return image_bytes, {"applied": False, "reason": "eye_contour_invalid", "regions": 0}
+            # Keep the whole iris patch inside the visible eyelid contour.
+            samples = [(new_x, new_y)]
+            for angle in range(0, 360, 45):
+                radians = math.radians(angle)
+                samples.append((new_x + math.cos(radians) * rx * 0.65, new_y + math.sin(radians) * ry * 0.65))
+            if any(cv2.pointPolygonTest(contour, (float(px), float(py)), True) < 1.0 for px, py in samples):
+                return image_bytes, {"applied": False, "reason": "target_iris_would_touch_eyelid", "regions": 0}
+            # Do not attempt to repair extremely small or partly hidden eyes.
+            if rx < 3 or ry < 2 or old_x < rx or old_y < ry or new_x < rx or new_y < ry or new_x >= width-rx or new_y >= height-ry:
+                return image_bytes, {"applied": False, "reason": "iris_region_too_small_or_outside_image", "regions": 0}
+            plans.append((name, (old_x, old_y), (new_x, new_y), (rx, ry)))
+            eye_details[name] = {
+                "dx_px": round(dx_px, 2),
+                "dy_px": round(dy_px, 2),
+                "gaze_before": {"x": round(float(eye["gaze_x"]), 4), "y": round(float(eye["gaze_y"]), 4)},
+                "gaze_target": {"x": round(float(target_eye["gaze_x"]), 4), "y": round(float(target_eye["gaze_y"]), 4)},
+            }
+
+        for _name, old_center, new_center, radii in plans:
+            old_mask = np.zeros((height, width), dtype=np.uint8)
+            old_point = (int(round(old_center[0])), int(round(old_center[1])))
+            new_point = (int(round(new_center[0])), int(round(new_center[1])))
+            angle = 0.0
+            rx, ry = radii
+            cv2.ellipse(old_mask, old_point, (rx, ry), angle, 0, 360, 255, -1, cv2.LINE_AA)
+            # Inpaint only the former iris location; all pixels outside these two
+            # tiny eye-local areas remain byte-for-byte unchanged before PNG encoding.
+            cleared = cv2.inpaint(working, old_mask, 2.0, cv2.INPAINT_TELEA)
+            matrix = np.asarray([[1.0, 0.0, new_point[0] - old_point[0]], [0.0, 1.0, new_point[1] - old_point[1]]], dtype=np.float32)
+            shifted_patch = cv2.warpAffine(original, matrix, (width, height), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+            shifted_mask = cv2.warpAffine(old_mask, matrix, (width, height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+            alpha = cv2.GaussianBlur(shifted_mask, (0, 0), sigmaX=1.0, sigmaY=1.0).astype(np.float32) / 255.0
+            alpha = alpha[:, :, None]
+            working = np.clip(cleared.astype(np.float32) * (1.0 - alpha) + shifted_patch.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
+
+        output = io.BytesIO()
+        Image.fromarray(cv2.cvtColor(working, cv2.COLOR_BGR2RGB)).save(output, format="PNG", optimize=True)
+        corrected_bytes = output.getvalue()
+        return corrected_bytes, {
+            "applied": True,
+            "method": "opencv_local_iris_translation",
+            "reason": "both_irises_shifted_inside_existing_eye_openings",
+            "regions": 2,
+            "max_normalized_delta": round(max_error, 4),
+            "eyes": eye_details,
+        }
+    except Exception as exc:
+        return image_bytes, {
+            "applied": False,
+            "reason": f"local_gaze_processing_error:{type(exc).__name__}",
+            "regions": 0,
+        }
+
+
+def correct_generated_gaze_to_template(
+    image_bytes: bytes,
+    target_profile: dict[str, Any] | None,
+) -> tuple[bytes, dict[str, Any]]:
+    """Conservatively align generated iris positions to the template, without another model call."""
+    if not target_profile:
+        return image_bytes, {"attempted": False, "applied": False, "reason": "template_gaze_unavailable", "regions": 0}
+    try:
+        generated_profile = analyse_face_pose(image_bytes)
+    except Exception as exc:
+        return image_bytes, {"attempted": True, "applied": False, "reason": f"generated_face_analysis_failed:{type(exc).__name__}", "regions": 0}
+    if not generated_profile:
+        return image_bytes, {"attempted": True, "applied": False, "reason": "generated_face_not_detected", "regions": 0}
+
+    # Do not use a local eye correction to compensate for a materially different
+    # head pose. Head pose is already handled by Pose Transfer and must remain so.
+    pose_delta = _pose_deltas(generated_profile, target_profile)
+    for key, limit in (("yaw_deg", 18.0), ("pitch_deg", 18.0), ("roll_deg", 14.0)):
+        value = pose_delta.get(key)
+        if value is None or float(value) > limit:
+            return image_bytes, {
+                "attempted": True,
+                "applied": False,
+                "reason": f"generated_head_pose_not_close:{key}",
+                "regions": 0,
+                "head_pose_delta": pose_delta,
+            }
+
+    corrected_bytes, info = apply_local_iris_gaze_correction(image_bytes, generated_profile, target_profile)
+    info = {"attempted": True, **info, "head_pose_delta": pose_delta}
+    if not info.get("applied"):
+        return image_bytes, info
+
+    # Verify that the measured gaze actually moved closer and that the operation
+    # did not materially alter head pose or expression. Otherwise roll back.
+    try:
+        corrected_profile = analyse_face_pose(corrected_bytes)
+    except Exception:
+        corrected_profile = None
+    if not corrected_profile:
+        return image_bytes, {**info, "applied": False, "reason": "post_correction_face_check_failed", "regions": 0}
+    target_gaze_x, target_gaze_y = target_profile.get("gaze_x"), target_profile.get("gaze_y")
+    before_gaze_x, before_gaze_y = generated_profile.get("gaze_x"), generated_profile.get("gaze_y")
+    after_gaze_x, after_gaze_y = corrected_profile.get("gaze_x"), corrected_profile.get("gaze_y")
+    if any(value is None for value in (target_gaze_x, target_gaze_y, before_gaze_x, before_gaze_y, after_gaze_x, after_gaze_y)):
+        return image_bytes, {**info, "applied": False, "reason": "post_correction_gaze_measurement_unavailable", "regions": 0}
+    before_error = math.hypot(float(before_gaze_x) - float(target_gaze_x), float(before_gaze_y) - float(target_gaze_y))
+    after_error = math.hypot(float(after_gaze_x) - float(target_gaze_x), float(after_gaze_y) - float(target_gaze_y))
+    geometry_checks = {
+        "yaw_deg": 1.25,
+        "pitch_deg": 1.25,
+        "roll_deg": 1.25,
+        "smile_score": 0.025,
+    }
+    for key, tolerance in geometry_checks.items():
+        a, b = generated_profile.get(key), corrected_profile.get(key)
+        if a is not None and b is not None and abs(float(a) - float(b)) > tolerance:
+            return image_bytes, {
+                **info,
+                "applied": False,
+                "reason": f"post_correction_geometry_check_failed:{key}",
+                "regions": 0,
+                "gaze_error_before": round(before_error, 4),
+                "gaze_error_after": round(after_error, 4),
+            }
+    if after_error >= before_error - 0.008:
+        return image_bytes, {
+            **info,
+            "applied": False,
+            "reason": "post_correction_gaze_did_not_improve",
+            "regions": 0,
+            "gaze_error_before": round(before_error, 4),
+            "gaze_error_after": round(after_error, 4),
+        }
+    return corrected_bytes, {
+        **info,
+        "applied": True,
+        "reason": "post_correction_checks_passed",
+        "gaze_error_before": round(before_error, 4),
+        "gaze_error_after": round(after_error, 4),
+    }
+
 def analyse_face_poses(
     image_list: list[dict[str, Any]],
     auto_orient_first_n: int = 0,
