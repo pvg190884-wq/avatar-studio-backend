@@ -2,7 +2,7 @@ import importlib.util
 import pathlib
 import unittest
 
-MODULE_PATH = pathlib.Path(__file__).parents[1] / "routers" / "create_studio_pose_matching.py"
+MODULE_PATH = pathlib.Path(__file__).parents[1] / "backend" / "routers" / "create_studio_pose_matching.py"
 spec = importlib.util.spec_from_file_location("pose_matching_test_module", MODULE_PATH)
 pose = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
