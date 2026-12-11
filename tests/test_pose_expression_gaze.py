@@ -487,3 +487,76 @@ def test_generated_gaze_wrapper_does_not_block_iris_fix_for_21_degree_pitch_delt
     assert info["reason"] == "post_correction_checks_passed"
     assert info["gaze_error_after"] < info["gaze_error_before"]
     assert corrected_bytes != original_bytes
+
+
+def _synthetic_narrow_upper_eyelid_profile(gaze_y=0.0):
+    """Synthetic eye with a naturally lowered upper lid and a slightly occluded iris."""
+    profile = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=gaze_y)
+    # Bring the central upper-lid landmarks down while retaining the same
+    # outer eye corners and lower lid. This makes a 40% upward iris step
+    # partially overlap the upper eyelid without moving the iris centre outside.
+    for point_id, y in {
+        "160": 0.395, "159": 0.390, "158": 0.395, "157": 0.400,
+        "387": 0.395, "386": 0.390, "385": 0.395, "384": 0.400,
+    }.items():
+        profile["keypoints"][point_id][1] = y
+    eye_mid_y = (0.390 + 0.460) / 2.0
+    eye_height = 0.460 - 0.390
+    for region in profile["iris_regions"].values():
+        region["center"][1] = eye_mid_y + gaze_y * eye_height
+    return profile
+
+
+def test_local_gaze_allows_partial_eyelid_occlusion_and_preserves_lid_pixels():
+    import cv2
+    import numpy as np
+    from PIL import Image
+    from routers.create_studio_pose_matching import (
+        _eye_gaze_measurements,
+        apply_local_iris_gaze_correction,
+    )
+
+    generated = _synthetic_narrow_upper_eyelid_profile(gaze_y=0.0)
+    target = _synthetic_narrow_upper_eyelid_profile(gaze_y=-0.50)
+    original_bytes = _synthetic_eye_image(generated)
+    corrected_bytes, info = apply_local_iris_gaze_correction(original_bytes, generated, target)
+
+    assert info["applied"] is True
+    assert info["regions"] == 2
+    assert info["eyelid_overlap_allowed"] is True
+    assert info["eyelid_pixels_preserved"] is True
+    assert info["correction_scale"] == pytest.approx(0.40, abs=0.001)
+    assert info["reason"] == "both_irises_shifted_with_eyelid_occlusion_clipped"
+    assert info["eyes"]["left"]["target_visible_fraction"] < 1.0
+    assert info["eyes"]["right"]["target_visible_fraction"] < 1.0
+    assert info["eyes"]["left"]["target_visible_fraction"] >= 0.55
+    assert info["eyes"]["right"]["target_visible_fraction"] >= 0.55
+
+    with Image.open(BytesIO(original_bytes)) as a, Image.open(BytesIO(corrected_bytes)) as b:
+        original = np.asarray(a.convert("RGB"), dtype=np.int16)
+        corrected = np.asarray(b.convert("RGB"), dtype=np.int16)
+
+    changed = np.max(np.abs(original - corrected), axis=2) > 2
+    generated_eyes = _eye_gaze_measurements(generated)
+    protected = np.ones(changed.shape, dtype=np.uint8) * 255
+    for eye in generated_eyes.values():
+        aperture = np.zeros(changed.shape, dtype=np.uint8)
+        cv2.fillPoly(aperture, [np.asarray(eye["contour"], dtype=np.int32)], 255)
+        safe_aperture = cv2.erode(aperture, np.ones((3, 3), dtype=np.uint8), iterations=1)
+        protected[safe_aperture > 0] = 0
+    # No changed pixel may cross the one-pixel eyelid guard or touch another
+    # part of the face: only the visible interior of the two eye openings changes.
+    assert not changed[protected > 0].any()
+
+
+def test_local_gaze_rejects_destination_when_iris_centre_leaves_eye_aperture():
+    from routers.create_studio_pose_matching import apply_local_iris_gaze_correction
+
+    generated = _synthetic_narrow_upper_eyelid_profile(gaze_y=-0.35)
+    target = _synthetic_narrow_upper_eyelid_profile(gaze_y=-1.40)
+    original_bytes = _synthetic_eye_image(generated)
+    corrected_bytes, info = apply_local_iris_gaze_correction(original_bytes, generated, target)
+
+    assert corrected_bytes == original_bytes
+    assert info["applied"] is False
+    assert info["reason"] == "target_iris_center_outside_eye_aperture"
