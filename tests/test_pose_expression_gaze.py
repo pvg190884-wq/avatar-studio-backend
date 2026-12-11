@@ -144,14 +144,17 @@ def test_neutral_reference_does_not_get_hard_locked_under_smiling_template():
 
 def test_template_prompt_keeps_smile_and_uses_scene_gaze_independently_of_head_turn():
     batch_file = BACKEND_ROOT / "routers" / "create_studio_gpt_batch.py"
+    if not batch_file.exists():
+        batch_file = Path(__file__).resolve().parent / "reference" / "create_studio_gpt_batch.py"
     source = batch_file.read_text(encoding="utf-8")
     assert source.count("FACE_TEMPLATE_EXPRESSION_GAZE_PROMPT") >= 4  # definition + three template paths
     assert "не делай нейтральное или серьёзное лицо" in source
     assert "используй именно его как основной ориентир мимики" in source
     assert "если ни один референс не улыбается" in source.lower()
-    assert "не направляй глаза в объектив автоматически" in source
-    assert "направление взгляда всегда бери из последнего изображения сцены" in source.lower()
-    assert "положение головы и направление глаз — разные параметры" in source.lower()
+    assert "повторяй направление взгляда из шаблона независимо от поворота головы" in source.lower()
+    assert "последнем изображении сцены" in source.lower()
+    assert "независимо от поворота головы" in source.lower()
+    assert "если персонаж смотрит в объектив" in source.lower()
     assert "повторяет наклон головы" in source
 
 
@@ -287,6 +290,21 @@ def _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0):
         374:(0.665,0.46), 373:(0.69,0.46), 390:(0.72,0.45), 249:(0.73,0.435),
     }
     keypoints.update({str(k): list(v) for k,v in right_contour.items()})
+    # Stable synthetic lip contour used by the pixel-integrity guard. The eye
+    # postprocessor must never modify any pixels inside this mouth envelope.
+    mouth_points = {
+        146:(0.435,0.735), 91:(0.445,0.715), 181:(0.455,0.705), 84:(0.470,0.700),
+        17:(0.500,0.700), 314:(0.530,0.700), 405:(0.545,0.705), 321:(0.555,0.715),
+        375:(0.565,0.735), 308:(0.560,0.750), 324:(0.550,0.760), 318:(0.535,0.765),
+        402:(0.520,0.770), 317:(0.500,0.772), 87:(0.480,0.770), 178:(0.465,0.765),
+        88:(0.450,0.760), 95:(0.440,0.750), 78:(0.460,0.735), 191:(0.475,0.725),
+        80:(0.490,0.720), 81:(0.500,0.718), 82:(0.510,0.720), 312:(0.525,0.725),
+        311:(0.540,0.735), 310:(0.545,0.745), 415:(0.535,0.755), 409:(0.520,0.758),
+        270:(0.510,0.755), 269:(0.500,0.752), 267:(0.490,0.755), 0:(0.500,0.735),
+        37:(0.475,0.710), 39:(0.485,0.705), 40:(0.495,0.704), 185:(0.465,0.715),
+        61:(0.435,0.735), 291:(0.565,0.735), 13:(0.500,0.718), 14:(0.500,0.752),
+    }
+    keypoints.update({str(k): list(v) for k, v in mouth_points.items()})
     # Explicit eye landmarks required by the production geometry helper.
     keypoints.update({
         "263":[0.75,0.42], "362":[0.58,0.42], "386":[0.665,0.38], "374":[0.665,0.46],
@@ -441,6 +459,92 @@ def test_generated_gaze_wrapper_accepts_only_verified_improvement(monkeypatch):
     assert info["applied"] is True
     assert info["reason"] == "post_correction_checks_passed"
     assert info["gaze_error_after"] < info["gaze_error_before"]
+    assert corrected_bytes != original_bytes
+
+
+def test_generated_gaze_wrapper_ignores_smile_metric_drift_when_mouth_pixels_are_unchanged(monkeypatch):
+    import copy
+    import routers.create_studio_pose_matching as pose_module
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    target = _synthetic_local_gaze_profile(gaze_x=0.07, gaze_y=-0.08)
+    after = copy.deepcopy(generated)
+    after["gaze_x"] = target["gaze_x"]
+    after["gaze_y"] = target["gaze_y"]
+    # Simulate FaceMesh re-scoring noise: the derived smile score shifts even
+    # though the actual mouth pixels are byte-for-byte unchanged.
+    after["smile_score"] = generated["smile_score"] + 0.10
+    checked_profiles = iter((generated, after))
+    monkeypatch.setattr(pose_module, "analyse_face_pose", lambda _image: next(checked_profiles))
+    original_bytes = _synthetic_eye_image(generated)
+
+    corrected_bytes, info = pose_module.correct_generated_gaze_to_template(original_bytes, target)
+
+    assert info["applied"] is True
+    assert info["pass_count_accepted"] == 1
+    assert info["smile_score_metric_delta_first_pass"] == pytest.approx(0.10)
+    assert info["smile_pixel_integrity_first_pass"]["verified"] is True
+    assert info["smile_pixel_integrity_first_pass"]["changed_pixels"] == 0
+    assert corrected_bytes != original_bytes
+
+
+def test_generated_gaze_wrapper_rejects_any_actual_mouth_pixel_change(monkeypatch):
+    import copy
+    import routers.create_studio_pose_matching as pose_module
+    from PIL import Image
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    target = _synthetic_local_gaze_profile(gaze_x=0.07, gaze_y=-0.08)
+    after = copy.deepcopy(generated)
+    after["gaze_x"] = target["gaze_x"]
+    after["gaze_y"] = target["gaze_y"]
+    checked_profiles = iter((generated, after))
+    monkeypatch.setattr(pose_module, "analyse_face_pose", lambda _image: next(checked_profiles))
+    original_bytes = _synthetic_eye_image(generated)
+
+    def fake_apply(image_bytes, _generated, _target):
+        with Image.open(BytesIO(image_bytes)) as opened:
+            edited = opened.convert("RGB")
+        # Modify a pixel inside the synthetic mouth ROI (around x=0.5, y=0.735).
+        edited.putpixel((180, 132), (255, 0, 0))
+        out = BytesIO()
+        edited.save(out, format="PNG")
+        return out.getvalue(), {"applied": True, "regions": 2, "correction_scale": 0.4}
+
+    monkeypatch.setattr(pose_module, "apply_local_iris_gaze_correction", fake_apply)
+    corrected_bytes, info = pose_module.correct_generated_gaze_to_template(original_bytes, target)
+
+    assert corrected_bytes == original_bytes
+    assert info["applied"] is False
+    assert info["reason"] == "post_correction_smile_pixel_integrity_failed"
+    assert info["smile_pixel_integrity"]["verified"] is False
+    assert info["smile_pixel_integrity"]["changed_pixels"] > 0
+
+
+def test_two_pass_gaze_accepts_second_pass_when_both_mouth_and_head_geometry_are_unchanged(monkeypatch):
+    import copy
+    import routers.create_studio_pose_matching as pose_module
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    target = _synthetic_local_gaze_profile(gaze_x=0.07, gaze_y=-0.08)
+    after_first = _synthetic_local_gaze_profile(gaze_x=0.028, gaze_y=-0.032)
+    after_second = _synthetic_local_gaze_profile(gaze_x=0.0448, gaze_y=-0.0512)
+    # The second analysis retains a modest detector drift in smile_score.
+    after_first["smile_score"] = generated["smile_score"] + 0.04
+    after_second["smile_score"] = generated["smile_score"] + 0.05
+    checked_profiles = iter((generated, after_first, after_second))
+    monkeypatch.setattr(pose_module, "analyse_face_pose", lambda _image: next(checked_profiles))
+    original_bytes = _synthetic_eye_image(generated)
+
+    corrected_bytes, info = pose_module.correct_generated_gaze_to_template(original_bytes, target)
+
+    assert info["applied"] is True
+    assert info["pass_count_attempted"] == 2
+    assert info["pass_count_accepted"] == 2
+    assert info["second_pass_applied"] is True
+    assert info["gaze_error_after_second_pass"] < info["gaze_error_after_first_pass"]
+    assert info["smile_pixel_integrity_first_pass"]["verified"] is True
+    assert info["smile_pixel_integrity_second_pass"]["verified"] is True
     assert corrected_bytes != original_bytes
 
 
