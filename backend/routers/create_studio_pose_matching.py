@@ -186,8 +186,15 @@ def _pose_angles(landmarks, width: int, height: int) -> tuple[float | None, floa
         return None, None, float(roll)
 
 
-def _expression_metrics(landmarks, width: int, height: int) -> tuple[float, float | None]:
-    """Coarse mouth/gaze descriptors; not a semantic emotion classifier."""
+SMILE_SCORE_MIN = 0.28
+# All current Create Studio templates depict a smiling child. Do not rely on
+# FaceMesh smile classification of a small/partly occluded template to decide
+# whether smile-aware source selection should run.
+TEMPLATE_REQUIRES_SMILE = True
+
+
+def _expression_metrics(landmarks, width: int, height: int) -> tuple[float, float | None, float | None, float]:
+    """Measure mouth expression, smile curvature and two-axis iris gaze."""
     left_eye = _landmark_xy(landmarks, 33, width, height)
     right_eye = _landmark_xy(landmarks, 263, width, height)
     eye_distance = max(_distance(left_eye, right_eye), 1.0)
@@ -198,21 +205,61 @@ def _expression_metrics(landmarks, width: int, height: int) -> tuple[float, floa
     lower_lip = _landmark_xy(landmarks, 14, width, height)
     mouth_width = _distance(mouth_left, mouth_right) / eye_distance
     mouth_open = _distance(upper_lip, lower_lip) / eye_distance
-    corner_lift = ((upper_lip[1] + lower_lip[1]) / 2.0 - (mouth_left[1] + mouth_right[1]) / 2.0) / eye_distance
+    mouth_center_y = (upper_lip[1] + lower_lip[1]) / 2.0
+    mouth_corner_y = (mouth_left[1] + mouth_right[1]) / 2.0
+    # Use three visual cues rather than lip-corner lift alone: natural mouth
+    # width, raised corners and mouth opening. This catches closed-mouth smiles
+    # even when perspective or the child's expression makes corner lift weak.
+    corner_lift = (mouth_center_y - mouth_corner_y) / eye_distance
+    width_component = min(1.0, max(0.0, (mouth_width - 0.45) / 0.22))
+    corner_component = min(1.0, max(0.0, corner_lift / 0.05))
+    opening_component = min(1.0, max(0.0, mouth_open / 0.10))
+    # Mouth width alone is not enough: naturally wide or neutral lips can be
+    # misclassified as a smile. Require stronger evidence from lip-corner lift
+    # or mouth opening as well as width.
+    smile_score = (0.30 * width_component) + (0.50 * corner_component) + (0.20 * opening_component)
     expression_index = (0.55 * mouth_width) + (0.30 * mouth_open) + (0.15 * corner_lift)
 
+    gaze_x_values = []
     gaze_y_values = []
     if len(landmarks) >= 478:
-        for iris_ids, eye_top_id, eye_bottom_id in (
-            (range(468, 473), 159, 145),
-            (range(473, 478), 386, 374),
+        for iris_ids, eye_top_id, eye_bottom_id, eye_corner_a, eye_corner_b in (
+            (range(468, 473), 159, 145, 33, 133),
+            (range(473, 478), 386, 374, 263, 362),
         ):
+            iris_x = sum(float(landmarks[i].x) for i in iris_ids) / 5.0
             iris_y = sum(float(landmarks[i].y) for i in iris_ids) / 5.0
+            corner_a_x = float(landmarks[eye_corner_a].x)
+            corner_b_x = float(landmarks[eye_corner_b].x)
+            eye_mid_x = (corner_a_x + corner_b_x) / 2.0
+            eye_width = max(abs(corner_b_x - corner_a_x), 0.004)
+            gaze_x_values.append((iris_x - eye_mid_x) / eye_width)
+
             eye_mid_y = (float(landmarks[eye_top_id].y) + float(landmarks[eye_bottom_id].y)) / 2.0
             eye_height = max(abs(float(landmarks[eye_bottom_id].y) - float(landmarks[eye_top_id].y)), 0.004)
             gaze_y_values.append((iris_y - eye_mid_y) / eye_height)
+
+    gaze_x = float(sum(gaze_x_values) / len(gaze_x_values)) if gaze_x_values else None
     gaze_y = float(sum(gaze_y_values) / len(gaze_y_values)) if gaze_y_values else None
-    return float(expression_index), gaze_y
+    return float(expression_index), gaze_x, gaze_y, float(smile_score)
+
+
+def _profile_smile_score(profile: dict[str, Any] | None) -> float:
+    if not profile:
+        return 0.0
+    try:
+        return max(0.0, float(profile.get("smile_score", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _profile_is_smiling(profile: dict[str, Any] | None) -> bool:
+    if not profile:
+        return False
+    explicit = profile.get("smile_detected")
+    if explicit is not None:
+        return bool(explicit)
+    return _profile_smile_score(profile) >= SMILE_SCORE_MIN
 
 
 def _face_quality(image_rgb: np.ndarray, bbox: tuple[int, int, int, int]) -> float:
@@ -232,6 +279,164 @@ def _face_quality(image_rgb: np.ndarray, bbox: tuple[int, int, int, int]) -> flo
     return round(0.65 * width_quality + 0.35 * sharpness_quality, 4)
 
 
+def _normalised_iris_regions(landmarks) -> dict[str, dict[str, list[float] | float]] | None:
+    """Return small normalized iris bounds for optional local gaze edits.
+
+    These points are kept separate from the general alignment keypoints so
+    they cannot influence face geometry restoration or identity matching.
+    """
+    if len(landmarks) < 478:
+        return None
+    result: dict[str, dict[str, list[float] | float]] = {}
+    for name, center_id, rim_ids in (
+        ("left", 468, (469, 470, 471, 472)),
+        ("right", 473, (474, 475, 476, 477)),
+    ):
+        center = landmarks[center_id]
+        cx, cy = float(center.x), float(center.y)
+        rx = max(abs(float(landmarks[i].x) - cx) for i in rim_ids)
+        ry = max(abs(float(landmarks[i].y) - cy) for i in rim_ids)
+        if not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(rx) and math.isfinite(ry)):
+            return None
+        if rx <= 0.0 or ry <= 0.0:
+            return None
+        result[name] = {
+            "center": [round(cx, 7), round(cy, 7)],
+            "radius_x": round(rx, 7),
+            "radius_y": round(ry, 7),
+        }
+    return result
+
+
+def add_local_iris_edit_windows(
+    mask_png: bytes,
+    source_profile: dict[str, Any] | None,
+    gaze_deltas: dict[str, float | None] | None,
+    *,
+    min_delta: float = 0.06,
+    max_delta: float = 0.35,
+) -> tuple[bytes, dict[str, Any]]:
+    """Open only tiny iris-sized windows in an otherwise protected face mask.
+
+    A missing/uncertain measurement or a large gaze mismatch leaves the mask
+    byte-for-byte unchanged. The function never opens eyelids, eye corners,
+    brows, cheeks or any other part of the face for editing.
+    """
+    deltas = gaze_deltas or {}
+    known_deltas = [
+        abs(float(deltas[name]))
+        for name in ("gaze_x", "gaze_y")
+        if deltas.get(name) is not None
+    ]
+    if not known_deltas:
+        return mask_png, {"applied": False, "regions": 0, "reason": "gaze_measurement_unavailable"}
+    max_gaze_delta = max(known_deltas)
+    if max_gaze_delta < float(min_delta):
+        return mask_png, {"applied": False, "regions": 0, "reason": "gaze_already_close", "max_delta": round(max_gaze_delta, 4)}
+    if max_gaze_delta > float(max_delta):
+        return mask_png, {"applied": False, "regions": 0, "reason": "gaze_delta_outside_safe_local_range", "max_delta": round(max_gaze_delta, 4)}
+    if not source_profile:
+        return mask_png, {"applied": False, "regions": 0, "reason": "source_profile_unavailable", "max_delta": round(max_gaze_delta, 4)}
+
+    iris_regions = source_profile.get("iris_regions") or {}
+    keypoints = source_profile.get("keypoints") or {}
+    required = ("left", "right")
+    if any(name not in iris_regions for name in required):
+        return mask_png, {"applied": False, "regions": 0, "reason": "both_iris_regions_required", "max_delta": round(max_gaze_delta, 4)}
+    required_points = ("33", "133", "159", "145", "263", "362", "386", "374")
+    if any(name not in keypoints for name in required_points):
+        return mask_png, {"applied": False, "regions": 0, "reason": "eye_contour_landmarks_unavailable", "max_delta": round(max_gaze_delta, 4)}
+
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+    try:
+        with Image.open(io.BytesIO(mask_png)) as opened:
+            mask = opened.convert("RGBA")
+        width, height = mask.size
+        alpha = mask.getchannel("A")
+        windows = Image.new("L", mask.size, 255)
+        draw = ImageDraw.Draw(windows)
+        eye_specs = (
+            ("left", "33", "133", "159", "145"),
+            ("right", "263", "362", "386", "374"),
+        )
+        opened_regions = 0
+        for name, corner_a, corner_b, top_id, bottom_id in eye_specs:
+            region = iris_regions[name]
+            center = region.get("center") or []
+            if len(center) != 2:
+                continue
+            cx = float(center[0]) * width
+            cy = float(center[1]) * height
+            point_a = keypoints[corner_a]
+            point_b = keypoints[corner_b]
+            point_top = keypoints[top_id]
+            point_bottom = keypoints[bottom_id]
+            eye_width = math.hypot(
+                (float(point_a[0]) - float(point_b[0])) * width,
+                (float(point_a[1]) - float(point_b[1])) * height,
+            )
+            eye_height = abs(float(point_bottom[1]) - float(point_top[1])) * height
+            if eye_width < 12.0 or eye_height < 5.0:
+                continue
+            eye_left = min(float(point_a[0]), float(point_b[0])) * width
+            eye_right = max(float(point_a[0]), float(point_b[0])) * width
+            eye_top = min(float(point_top[1]), float(point_bottom[1])) * height
+            eye_bottom = max(float(point_top[1]), float(point_bottom[1])) * height
+            if not (
+                eye_left + eye_width * 0.10 <= cx <= eye_right - eye_width * 0.10
+                and eye_top + eye_height * 0.10 <= cy <= eye_bottom - eye_height * 0.10
+            ):
+                continue
+            rx = min(max(float(region.get("radius_x", 0.0)) * width * 1.7, eye_width * 0.10), eye_width * 0.22)
+            ry = min(max(float(region.get("radius_y", 0.0)) * height * 1.7, eye_height * 0.18), eye_height * 0.30)
+            rx = min(rx, eye_width * 0.22)
+            ry = min(ry, eye_height * 0.30)
+            if rx < 2.0 or ry < 1.5:
+                continue
+            # Only the iris/pupil neighbourhood becomes editable. A soft 1 px
+            # transition limits a hard circular seam; the rest of the face mask
+            # remains exactly as it was.
+            draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=0)
+            opened_regions += 1
+
+        if opened_regions != 2:
+            mask.close()
+            alpha.close()
+            windows.close()
+            return mask_png, {"applied": False, "regions": 0, "reason": "could_not_build_both_safe_eye_windows", "max_delta": round(max_gaze_delta, 4)}
+
+        windows = windows.filter(ImageFilter.GaussianBlur(radius=1.0))
+        merged_alpha = ImageChops.darker(alpha, windows)
+        # Do not report success unless both pupil centres actually intersected
+        # opaque protected pixels and produced a real local opening.
+        changed = ImageChops.difference(alpha, merged_alpha).getbbox() is not None
+        if not changed:
+            mask.close()
+            alpha.close()
+            windows.close()
+            merged_alpha.close()
+            return mask_png, {"applied": False, "regions": 0, "reason": "eye_windows_outside_protected_mask", "max_delta": round(max_gaze_delta, 4)}
+
+        mask.putalpha(merged_alpha)
+        output = io.BytesIO()
+        mask.save(output, format="PNG", optimize=True)
+        result_bytes = output.getvalue()
+        mask.close()
+        alpha.close()
+        windows.close()
+        merged_alpha.close()
+        return result_bytes, {
+            "applied": True,
+            "regions": 2,
+            "reason": "iris_pupil_only_local_windows",
+            "max_delta": round(max_gaze_delta, 4),
+        }
+    except Exception:
+        # Safety-first: a mask-editing error must never remove face protection.
+        return mask_png, {"applied": False, "regions": 0, "reason": "local_gaze_mask_error", "max_delta": round(max_gaze_delta, 4)}
+
+
 def _profile_from_landmarks(landmarks, width: int, height: int, image_rgb: np.ndarray) -> dict[str, Any]:
     xs = [float(point.x) * width for point in landmarks]
     ys = [float(point.y) * height for point in landmarks]
@@ -241,7 +446,7 @@ def _profile_from_landmarks(landmarks, width: int, height: int, image_rgb: np.nd
     y1 = min(height, int(math.ceil(max(ys))))
     bbox = (x0, y0, max(1, x1 - x0), max(1, y1 - y0))
     yaw, pitch, roll = _pose_angles(landmarks, width, height)
-    expression_index, gaze_y = _expression_metrics(landmarks, width, height)
+    expression_index, gaze_x, gaze_y, smile_score = _expression_metrics(landmarks, width, height)
     return {
         "face_bbox": [int(v) for v in bbox],
         "face_width_px": int(bbox[2]),
@@ -250,6 +455,10 @@ def _profile_from_landmarks(landmarks, width: int, height: int, image_rgb: np.nd
         "pitch_deg": round(pitch, 2) if pitch is not None else None,
         "roll_deg": round(roll, 2),
         "expression_index": round(expression_index, 4),
+        "smile_score": round(smile_score, 4),
+        "smile_detected": bool(smile_score >= SMILE_SCORE_MIN),
+        "iris_regions": _normalised_iris_regions(landmarks),
+        "gaze_x": round(gaze_x, 4) if gaze_x is not None else None,
         "gaze_y": round(gaze_y, 4) if gaze_y is not None else None,
         "quality_score": _face_quality(image_rgb, bbox),
         "keypoints": _normalised_landmarks(landmarks, width, height),
@@ -858,8 +1067,8 @@ def _angle_delta(a: float | None, b: float | None) -> float | None:
 
 
 def _pose_deltas(source: dict[str, Any], target: dict[str, Any]) -> dict[str, float | None]:
-    source_gaze = source.get("gaze_y")
-    target_gaze = target.get("gaze_y")
+    source_gaze_x, target_gaze_x = source.get("gaze_x"), target.get("gaze_x")
+    source_gaze_y, target_gaze_y = source.get("gaze_y"), target.get("gaze_y")
     yaw_delta = _angle_delta(source.get("yaw_deg"), target.get("yaw_deg"))
     pitch_delta = _angle_delta(source.get("pitch_deg"), target.get("pitch_deg"))
     roll_delta = _angle_delta(source.get("roll_deg"), target.get("roll_deg"))
@@ -868,7 +1077,9 @@ def _pose_deltas(source: dict[str, Any], target: dict[str, Any]) -> dict[str, fl
         "pitch_deg": round(pitch_delta, 2) if pitch_delta is not None else None,
         "roll_deg": round(roll_delta, 2) if roll_delta is not None else None,
         "expression": round(abs(float(source.get("expression_index", 0.0)) - float(target.get("expression_index", 0.0))), 4),
-        "gaze_y": round(abs(float(source_gaze) - float(target_gaze)), 4) if source_gaze is not None and target_gaze is not None else None,
+        "smile": round(abs(_profile_smile_score(source) - _profile_smile_score(target)), 4),
+        "gaze_x": round(abs(float(source_gaze_x) - float(target_gaze_x)), 4) if source_gaze_x is not None and target_gaze_x is not None else None,
+        "gaze_y": round(abs(float(source_gaze_y) - float(target_gaze_y)), 4) if source_gaze_y is not None and target_gaze_y is not None else None,
     }
 
 
@@ -935,8 +1146,12 @@ def _candidate_cost(profile: dict[str, Any], target: dict[str, Any], preferred: 
         + (1.8 * float(deltas["pitch_deg"]) if deltas["pitch_deg"] is not None else 28.0)
         + (0.9 * float(deltas["roll_deg"]) if deltas["roll_deg"] is not None else 12.0)
         + 35.0 * float(deltas["expression"] or 0.0)
+        + 28.0 * float(deltas["smile"] or 0.0)
+        + 14.0 * float(deltas["gaze_x"] or 0.0)
         + 7.0 * float(deltas["gaze_y"] or 0.0)
     )
+    if _profile_is_smiling(target) and not _profile_is_smiling(profile):
+        cost += 42.0  # visible smile is a first-class match criterion for these templates
     quality = float(profile.get("quality_score", 0.5))
     cost += max(0.0, 0.65 - quality) * 18.0
     orientation_confidence = profile.get("orientation_confidence", "high")
@@ -969,8 +1184,13 @@ def choose_best_source(
         )
 
     if not target_profile:
-        preferred = next((item for item in valid if item[0] == preferred_source_index), None)
-        selected_index, selected_profile = preferred or max(valid, key=lambda item: float(item[1].get("quality_score", 0.0)))
+        # The current Create Studio template set is smile-led. Even when the
+        # template face itself cannot be measured, prefer a verified smiling
+        # identity reference over a neutral one.
+        smiling_valid = [(index, profile) for index, profile in valid if _profile_is_smiling(profile)]
+        selection_pool = smiling_valid or valid
+        preferred = next((item for item in selection_pool if item[0] == preferred_source_index), None)
+        selected_index, selected_profile = preferred or max(selection_pool, key=lambda item: float(item[1].get("quality_score", 0.0)))
         return {
             "source_index": selected_index,
             "source_pose": selected_profile,
@@ -987,19 +1207,83 @@ def choose_best_source(
             "pose_mode": "UNKNOWN",
             "pose_mode_warning": "Не удалось надёжно измерить ракурс лица на шаблоне; режим выбран консервативно.",
             "profile_reference_available": False,
+            "target_smiling": TEMPLATE_REQUIRES_SMILE,
+            "target_smile_detected_by_mesh": None,
+            "template_requires_smile": TEMPLATE_REQUIRES_SMILE,
+            "smile_reference_available": bool(smiling_valid),
+            "smile_priority_applied": bool(smiling_valid),
+            "selected_source_smiling": _profile_is_smiling(selected_profile),
+            "smile_selection_warning": None if smiling_valid else "На прошедших проверку исходниках не найден уверенный кадр с улыбкой; мимику нужно взять из шаблона.",
+            "source_candidate_summary": [
+                {
+                    "source_index_1based": index + 1,
+                    "smile_detected": _profile_is_smiling(profile),
+                    "smile_score": round(_profile_smile_score(profile), 4),
+                    "selected_pool": any(index == pool_index for pool_index, _ in selection_pool),
+                }
+                for index, profile in valid
+            ],
             "score": None,
             "message": (
                 f"Автоподбор: выбрано исходное фото №{selected_index + 1}. "
-                "Лицо на шаблоне не удалось измерить, поэтому пиксельная фиксация отключена; проверьте сходство результата."
+                + ("Приоритет отдан проверенному исходнику с улыбкой. " if smiling_valid else "Улыбающийся исходник не обнаружен. ")
+                + "Лицо на шаблоне не удалось измерить, поэтому пиксельная фиксация отключена; проверьте сходство результата."
             ),
         }
 
+    pose_mode = classify_pose_mode(target_profile)
+    # The user confirmed that every current template contains a smiling child.
+    # Treat smile as a template requirement even if landmarks under lighting,
+    # angle or partial occlusion under-score the target's mouth expression.
+    target_smile_detected = _profile_is_smiling(target_profile)
+    target_is_smiling = TEMPLATE_REQUIRES_SMILE or target_smile_detected
+    smiling_valid = [(index, profile) for index, profile in valid if _profile_is_smiling(profile)]
+    smile_reference_available = bool(smiling_valid)
+    smile_priority_applied = False
+    selection_pool = valid
+
+    if target_is_smiling and smiling_valid:
+        # A real smiling reference wins over a neutral frame for every current
+        # template. Pose, gaze and image quality still rank candidates WITHIN
+        # the smiling pool; they must not silently replace a smile with neutral
+        # expression. Mask safety is decided afterwards, independently.
+        selection_pool = smiling_valid
+        smile_priority_applied = True
+
     ranked = []
+    candidate_selection_summary = []
     for index, profile in valid:
         cost, deltas = _candidate_cost(profile, target_profile, index == preferred_source_index)
-        ranked.append((cost, index, profile, deltas))
+        candidate_selection_summary.append({
+            "source_index_1based": index + 1,
+            "smile_detected": _profile_is_smiling(profile),
+            "smile_score": round(_profile_smile_score(profile), 4),
+            "yaw_delta_deg": deltas.get("yaw_deg"),
+            "pitch_delta_deg": deltas.get("pitch_deg"),
+            "roll_delta_deg": deltas.get("roll_deg"),
+            "gaze_x_delta": deltas.get("gaze_x"),
+            "gaze_y_delta": deltas.get("gaze_y"),
+            "expression_delta": deltas.get("expression"),
+            "selection_cost": round(float(cost), 3),
+            "selected_pool": any(index == pool_index for pool_index, _ in selection_pool),
+        })
+        if any(index == pool_index for pool_index, _ in selection_pool):
+            ranked.append((cost, index, profile, deltas))
     cost, selected_index, selected_profile, deltas = min(ranked, key=lambda item: item[0])
-    pose_mode = classify_pose_mode(target_profile)
+    selected_source_smiling = _profile_is_smiling(selected_profile)
+    smile_selection_warning = None
+    if target_is_smiling and not smile_reference_available:
+        smile_selection_warning = "В прошедших проверку исходниках не найден уверенный кадр с улыбкой; мимику нужно естественно взять из шаблона, не меняя геометрию лица."
+    elif target_is_smiling and not smile_priority_applied:
+        smile_selection_warning = "Хотя шаблон требует улыбку, среди проверенных исходников не удалось подтвердить улыбающийся кадр; мимику нужно взять из шаблона."
+    if target_is_smiling and selected_source_smiling:
+        pose_limits = (20.0, 16.0, 12.0) if pose_mode == "FRONTAL" else (35.0, 25.0, 18.0)
+        pose_values = (deltas.get("yaw_deg"), deltas.get("pitch_deg"), deltas.get("roll_deg"))
+        if any(value is None or float(value) > limit for value, limit in zip(pose_values, pose_limits)):
+            smile_selection_warning = (
+                "Выбран улыбающийся исходник, как требует шаблон, но его ракурс отличается; "
+                "жёсткая маска будет разрешена только при безопасном совпадении позы и направления глаз."
+            )
     pose_transfer_required = _requires_pose_transfer(deltas)
     pose_transfer_reason = (
         "Ракурс шаблона отличается от выбранного оригинала; жёсткая маска зафиксировала бы фронтальное положение головы. "
@@ -1022,8 +1306,9 @@ def choose_best_source(
     # previous 0.18 threshold. Out-of-range source gaze is handled earlier by
     # orientation normalization; this delta is only used after that check.
     gaze_delta = deltas["gaze_y"]
-    gaze_pixel_ok = gaze_delta is None or float(gaze_delta) <= 0.55
-    gaze_close_ok = gaze_delta is None or float(gaze_delta) <= 0.85
+    gaze_x_delta = deltas.get("gaze_x")
+    smile_delta_value = float(deltas.get("smile") or 0.0)
+    gaze_pixel_ok = (gaze_delta is None or float(gaze_delta) <= 0.55) and (gaze_x_delta is None or float(gaze_x_delta) <= 0.12)
     surgical = (
         orientation_safe
         and deltas["yaw_deg"] is not None
@@ -1033,6 +1318,7 @@ def choose_best_source(
         and float(deltas["pitch_deg"]) <= 7.0
         and float(deltas["roll_deg"]) <= 5.0
         and float(deltas["expression"] or 0.0) <= 0.12
+        and smile_delta_value <= 0.14
         and gaze_pixel_ok
     )
     close = (
@@ -1044,7 +1330,7 @@ def choose_best_source(
         and float(deltas["pitch_deg"]) <= 13.0
         and float(deltas["roll_deg"]) <= 10.0
         and float(deltas["expression"] or 0.0) <= 0.30
-        and gaze_close_ok
+        and smile_delta_value <= 0.20
     )
     face_lock_skip_reason = None
     if surgical:
@@ -1081,6 +1367,7 @@ def choose_best_source(
                 and float(deltas["pitch_deg"]) <= 8.0
                 and float(deltas["roll_deg"]) <= 6.0
                 and float(deltas["expression"] or 0.0) <= 0.20
+                and gaze_pixel_ok
             )
             face_lock_skip_reason = (
                 "Защитная маска будет отправлена в OpenAI. После генерации будет предпринята точечная подстановка внутренних черт лица "
@@ -1117,6 +1404,7 @@ def choose_best_source(
     pitch_delta_value = deltas.get("pitch_deg")
     roll_delta_value = deltas.get("roll_deg")
     expression_delta_value = float(deltas.get("expression") or 0.0)
+    smile_delta_value = float(deltas.get("smile") or 0.0)
 
     profile_reference_available = False
     if pose_mode == "PROFILE" and target_yaw_abs is not None:
@@ -1154,6 +1442,8 @@ def choose_best_source(
                 and float(pitch_delta_value) <= 8.0
                 and float(roll_delta_value) <= 6.0
                 and expression_delta_value <= 0.20
+                and smile_delta_value <= 0.16
+                and gaze_pixel_ok
             )
             face_lock_skip_reason = (
                 None if surgical else
@@ -1194,6 +1484,8 @@ def choose_best_source(
                 and float(pitch_delta_value) <= 8.0
                 and float(roll_delta_value) <= 6.0
                 and expression_delta_value <= 0.20
+                and smile_delta_value <= 0.16
+                and gaze_pixel_ok
             )
             face_lock_skip_reason = (
                 None if surgical else
@@ -1234,6 +1526,7 @@ def choose_best_source(
             and pitch_delta_value is not None and float(pitch_delta_value) <= 12.0
             and roll_delta_value is not None and float(roll_delta_value) <= 10.0
             and expression_delta_value <= 0.35
+            and smile_delta_value <= 0.20
         )
         if profile_source_safe:
             pose_transfer_required = False
@@ -1247,6 +1540,8 @@ def choose_best_source(
                 and float(pitch_delta_value) <= 8.0
                 and float(roll_delta_value) <= 6.0
                 and expression_delta_value <= 0.20
+                and smile_delta_value <= 0.16
+                and gaze_pixel_ok
             )
             face_lock_skip_reason = (
                 None if surgical else
@@ -1274,6 +1569,11 @@ def choose_best_source(
     else:
         pose_mode_warning = "Не удалось надёжно определить абсолютный ракурс шаблона; применён консервативный режим по относительным углам."
 
+    if target_is_smiling and smile_reference_available and smile_priority_applied:
+        message += " Выбран реальный исходник с улыбкой, так как выражение шаблона также улыбчивое."
+    elif smile_selection_warning:
+        message += " " + smile_selection_warning
+
     if selected_profile.get("orientation_normalized"):
         rotation = int(selected_profile.get("orientation_rotation_ccw", 0) or 0)
         message += f" Исходник автоматически повёрнут на {rotation}° против часовой стрелки и повторно проанализирован."
@@ -1285,6 +1585,14 @@ def choose_best_source(
         "source_pose": selected_profile,
         "target_pose": target_profile,
         "deltas": deltas,
+        "smile_reference_available": smile_reference_available,
+        "smile_priority_applied": smile_priority_applied,
+        "target_smiling": target_is_smiling,
+        "target_smile_detected_by_mesh": target_smile_detected,
+        "template_requires_smile": TEMPLATE_REQUIRES_SMILE,
+        "selected_source_smiling": selected_source_smiling,
+        "smile_selection_warning": smile_selection_warning,
+        "source_candidate_summary": candidate_selection_summary,
         "match_class": match_class,
         "face_lock": face_lock,
         "face_mask": bool(face_mask),
