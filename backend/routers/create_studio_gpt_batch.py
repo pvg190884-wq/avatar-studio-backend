@@ -66,6 +66,7 @@ from routers.create_studio_pose_matching import (
     PoseMatchingError,
     analyse_face_poses,
     add_local_iris_edit_windows,
+    correct_generated_gaze_to_template,
     choose_best_source,
     normalize_face_reference_bytes,
     verify_normalized_face_references,
@@ -2434,6 +2435,7 @@ def _save_face_diagnostic_bundle(
         "local_gaze_edit_mask_applied": bool((payload.get("face_lock") or {}).get("local_gaze_edit_mask_applied", False)),
         "local_gaze_edit_mask_reason": (payload.get("face_lock") or {}).get("local_gaze_edit_mask_reason"),
         "local_gaze_edit_regions": int((payload.get("face_lock") or {}).get("local_gaze_edit_regions", 0)),
+        "local_gaze_correction": identity.get("local_gaze_correction"),
         "pixel_restore_enabled": bool((payload.get("face_lock") or {}).get("restore_original_pixels", False)),
         "feature_restore_enabled": bool((payload.get("face_lock") or {}).get("restore_face_features", False)),
         "face_lock_skip_reason": identity.get("face_lock_skip_reason"),
@@ -2593,6 +2595,41 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
             row.updated_at = datetime.utcnow()
             db.commit()
 
+        # If the whole-face mask was intentionally omitted for pose transfer,
+        # correct only the two iris regions after generation. This is local CPU
+        # post-processing: it does not call OpenAI again and never changes head pose.
+        local_gaze_correction = None
+        if (
+            not face_lock
+            and identity_match.get("target_pose")
+            and not billing.get("local_gaze_correction_attempted")
+        ):
+            corrected_bytes, local_gaze_correction = correct_generated_gaze_to_template(
+                image_bytes,
+                identity_match.get("target_pose"),
+            )
+            billing["local_gaze_correction_attempted"] = True
+            billing["local_gaze_correction"] = local_gaze_correction
+            identity_match["local_gaze_correction"] = local_gaze_correction
+            payload["identity_match"] = identity_match
+            if local_gaze_correction.get("applied"):
+                temp_gaze_path = raw_path + ".gaze.tmp"
+                with open(temp_gaze_path, "wb") as handle:
+                    handle.write(corrected_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temp_gaze_path, raw_path)
+                image_bytes = corrected_bytes
+                output_mime = "image/png"
+                row.output_mime = output_mime
+            row.usage_data = json.dumps(billing, ensure_ascii=False)
+            row.updated_at = datetime.utcnow()
+            db.commit()
+        elif billing.get("local_gaze_correction"):
+            local_gaze_correction = billing.get("local_gaze_correction")
+            identity_match["local_gaze_correction"] = local_gaze_correction
+            payload["identity_match"] = identity_match
+
         settings = payload.get("settings")
         output_path = raw_path
         output_mime = row.output_mime or "image/png"
@@ -2617,7 +2654,7 @@ def _finalize_saved_job_sync(job_id: str) -> bool:
         if identity_match:
             public_identity = {
                 key: identity_match.get(key)
-                for key in ("source_index", "source_name", "match_class", "face_lock", "deltas", "score", "message", "pose_mode", "pose_mode_warning", "profile_reference_available", "pose_transfer_required", "pose_transfer_reason")
+                for key in ("source_index", "source_name", "match_class", "face_lock", "deltas", "score", "message", "pose_mode", "pose_mode_warning", "profile_reference_available", "pose_transfer_required", "pose_transfer_reason", "local_gaze_correction")
                 if key in identity_match
             }
             if face_lock_result is not None:
