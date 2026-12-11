@@ -266,3 +266,157 @@ def test_gaze_difference_does_not_disable_an_otherwise_safe_frontal_face_mask():
     assert result["pose_transfer_required"] is False
     assert result["pixel_restore"] is False
     assert result["feature_restore"] is False
+
+
+def _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0):
+    width, height = 360, 180
+    keypoints = {}
+    # Image-left eye: outer corner is left, inner corner is right.
+    left_contour = {
+        33:(0.25,0.42), 246:(0.27,0.395), 161:(0.29,0.385), 160:(0.31,0.38),
+        159:(0.335,0.38), 158:(0.36,0.38), 157:(0.38,0.39), 173:(0.40,0.405),
+        133:(0.42,0.42), 155:(0.40,0.435), 154:(0.38,0.45), 153:(0.36,0.46),
+        145:(0.335,0.46), 144:(0.31,0.46), 163:(0.28,0.45), 7:(0.26,0.435),
+    }
+    keypoints.update({str(k): list(v) for k,v in left_contour.items()})
+    # Image-right eye: preserve the same screen-coordinate gaze convention.
+    right_contour = {
+        263:(0.75,0.42), 466:(0.74,0.405), 388:(0.72,0.39), 387:(0.69,0.38),
+        386:(0.665,0.38), 385:(0.64,0.38), 384:(0.62,0.39), 398:(0.60,0.405),
+        362:(0.58,0.42), 382:(0.60,0.435), 381:(0.62,0.45), 380:(0.64,0.46),
+        374:(0.665,0.46), 373:(0.69,0.46), 390:(0.72,0.45), 249:(0.73,0.435),
+    }
+    keypoints.update({str(k): list(v) for k,v in right_contour.items()})
+    # Explicit eye landmarks required by the production geometry helper.
+    keypoints.update({
+        "263":[0.75,0.42], "362":[0.58,0.42], "386":[0.665,0.38], "374":[0.665,0.46],
+    })
+    iris_regions = {}
+    for name, mid_x in (("left", 0.335), ("right", 0.665)):
+        eye_width = 0.17
+        eye_height = 0.08
+        iris_regions[name] = {
+            "center": [mid_x + gaze_x * eye_width, 0.42 + gaze_y * eye_height],
+            "radius_x": 0.018,
+            "radius_y": 0.025,
+        }
+    return {
+        "image_width": width,
+        "image_height": height,
+        "face_width_px": 180,
+        "face_height_px": 120,
+        "quality_score": 0.9,
+        "yaw_deg": -10.0,
+        "pitch_deg": -160.0,
+        "roll_deg": 0.0,
+        "smile_score": 0.4,
+        "gaze_x": gaze_x,
+        "gaze_y": gaze_y,
+        "iris_regions": iris_regions,
+        "keypoints": keypoints,
+    }
+
+
+def _synthetic_eye_image(profile):
+    import cv2
+    import numpy as np
+    from PIL import Image
+    width, height = profile["image_width"], profile["image_height"]
+    canvas = np.full((height, width, 3), (110, 145, 180), dtype=np.uint8)
+    for name, eye in profile["iris_regions"].items():
+        cx = int(round(eye["center"][0] * width))
+        cy = int(round(eye["center"][1] * height))
+        eye_mid_x = int(round((profile["keypoints"]["33"][0] + profile["keypoints"]["133"][0]) * width / 2)) if name == "left" else int(round((profile["keypoints"]["263"][0] + profile["keypoints"]["362"][0]) * width / 2))
+        eye_mid_y = int(round((profile["keypoints"]["159"][1] + profile["keypoints"]["145"][1]) * height / 2)) if name == "left" else int(round((profile["keypoints"]["386"][1] + profile["keypoints"]["374"][1]) * height / 2))
+        cv2.ellipse(canvas, (eye_mid_x, eye_mid_y), (23, 8), 0, 0, 360, (245, 245, 245), -1)
+        cv2.circle(canvas, (cx, cy), 5, (65, 105, 145), -1)
+        cv2.circle(canvas, (cx, cy), 2, (12, 18, 24), -1)
+        cv2.circle(canvas, (cx-1, cy-2), 1, (255, 255, 255), -1)
+    output = BytesIO()
+    Image.fromarray(canvas).save(output, format="PNG")
+    return output.getvalue()
+
+
+def test_local_gaze_postprocess_moves_only_two_irises_toward_template():
+    from PIL import Image
+    import numpy as np
+    from routers.create_studio_pose_matching import apply_local_iris_gaze_correction
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    target = _synthetic_local_gaze_profile(gaze_x=0.07, gaze_y=-0.08)
+    original_bytes = _synthetic_eye_image(generated)
+    corrected_bytes, info = apply_local_iris_gaze_correction(original_bytes, generated, target)
+
+    assert info["applied"] is True
+    assert info["regions"] == 2
+    with Image.open(BytesIO(original_bytes)) as a, Image.open(BytesIO(corrected_bytes)) as b:
+        original = np.asarray(a.convert("RGB"), dtype=np.int16)
+        corrected = np.asarray(b.convert("RGB"), dtype=np.int16)
+    # Only small eye-local disks are permitted to change.
+    changed = np.max(np.abs(original - corrected), axis=2) > 2
+    ys, xs = np.where(changed)
+    assert len(xs) > 0
+    assert xs.min() > 45 and xs.max() < 315
+    assert ys.min() > 45 and ys.max() < 105
+    assert not changed[10:30, 10:30].any()
+
+
+def test_local_gaze_postprocess_fails_closed_for_large_eye_shift():
+    from routers.create_studio_pose_matching import apply_local_iris_gaze_correction
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    target = _synthetic_local_gaze_profile(gaze_x=0.25, gaze_y=0.0)
+    original_bytes = _synthetic_eye_image(generated)
+    corrected_bytes, info = apply_local_iris_gaze_correction(original_bytes, generated, target)
+
+    assert corrected_bytes == original_bytes
+    assert info["applied"] is False
+    assert info["reason"] == "gaze_delta_outside_safe_local_range"
+
+
+def test_local_gaze_postprocess_fails_closed_when_target_eye_landmarks_missing():
+    from routers.create_studio_pose_matching import apply_local_iris_gaze_correction
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    target = _synthetic_local_gaze_profile(gaze_x=0.05, gaze_y=0.0)
+    target["keypoints"].pop("466", None)
+    original_bytes = _synthetic_eye_image(generated)
+    corrected_bytes, info = apply_local_iris_gaze_correction(original_bytes, generated, target)
+
+    assert corrected_bytes == original_bytes
+    assert info["applied"] is False
+    assert info["reason"] == "eye_landmarks_unavailable"
+
+
+def test_generated_gaze_wrapper_accepts_only_verified_improvement(monkeypatch):
+    import routers.create_studio_pose_matching as pose_module
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    target = _synthetic_local_gaze_profile(gaze_x=0.07, gaze_y=-0.08)
+    checked_profiles = iter((generated, target))
+    monkeypatch.setattr(pose_module, "analyse_face_pose", lambda _image: next(checked_profiles))
+    original_bytes = _synthetic_eye_image(generated)
+
+    corrected_bytes, info = pose_module.correct_generated_gaze_to_template(original_bytes, target)
+
+    assert info["attempted"] is True
+    assert info["applied"] is True
+    assert info["reason"] == "post_correction_checks_passed"
+    assert info["gaze_error_after"] < info["gaze_error_before"]
+    assert corrected_bytes != original_bytes
+
+
+def test_generated_gaze_wrapper_rolls_back_when_verification_does_not_improve(monkeypatch):
+    import routers.create_studio_pose_matching as pose_module
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    target = _synthetic_local_gaze_profile(gaze_x=0.07, gaze_y=-0.08)
+    checked_profiles = iter((generated, generated))
+    monkeypatch.setattr(pose_module, "analyse_face_pose", lambda _image: next(checked_profiles))
+    original_bytes = _synthetic_eye_image(generated)
+
+    corrected_bytes, info = pose_module.correct_generated_gaze_to_template(original_bytes, target)
+
+    assert corrected_bytes == original_bytes
+    assert info["applied"] is False
+    assert info["reason"] == "post_correction_gaze_did_not_improve"
