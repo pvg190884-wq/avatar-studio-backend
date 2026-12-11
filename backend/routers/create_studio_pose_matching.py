@@ -1096,8 +1096,10 @@ def apply_local_iris_gaze_correction(
     """Move only iris/pupil pixels a small, measured distance toward the template gaze.
 
     This is a post-generation pixel operation, not another model call. It fails
-    closed unless both eyes are measurable and both destinations stay inside
-    their existing eye openings. The surrounding face geometry is never warped.
+    closed unless both eyes are measurable and enough of each destination iris
+    remains visible inside its eye opening. Partial natural eyelid occlusion is
+    allowed: iris pixels are clipped to a slightly eroded eye-aperture mask so
+    eyelid contours remain untouched. The surrounding face geometry is never warped.
     """
     before = _eye_gaze_measurements(generated_profile)
     target = _eye_gaze_measurements(target_profile)
@@ -1181,39 +1183,106 @@ def apply_local_iris_gaze_correction(
             contour = np.asarray(eye["contour"], dtype=np.int32)
             if contour.ndim != 2 or contour.shape[0] < 8:
                 return image_bytes, {"applied": False, "reason": "eye_contour_invalid", "regions": 0}
-            # Keep the whole iris patch inside the visible eyelid contour.
-            samples = [(new_x, new_y)]
-            for angle in range(0, 360, 45):
-                radians = math.radians(angle)
-                samples.append((new_x + math.cos(radians) * rx * 0.65, new_y + math.sin(radians) * ry * 0.65))
-            if any(cv2.pointPolygonTest(contour, (float(px), float(py)), True) < 1.0 for px, py in samples):
-                return image_bytes, {"applied": False, "reason": "target_iris_would_touch_eyelid", "regions": 0}
-            # Do not attempt to repair extremely small or partly hidden eyes.
+            # Build the visible eye aperture from the existing eyelid contour.
+            # A one-pixel erosion keeps the eyelid edge itself protected while
+            # allowing the iris ellipse to be naturally clipped where a lid
+            # overlaps it. Requiring every ellipse sample to clear the lid by
+            # 1 px rejected valid upward/diagonal gazes unnecessarily.
+            aperture = np.zeros((height, width), dtype=np.uint8)
+            cv2.fillPoly(aperture, [contour], 255)
+            aperture_safe = cv2.erode(aperture, np.ones((3, 3), dtype=np.uint8), iterations=1)
+
+            old_point = (int(round(old_x)), int(round(old_y)))
+            new_point = (int(round(new_x)), int(round(new_y)))
             if rx < 3 or ry < 2 or old_x < rx or old_y < ry or new_x < rx or new_y < ry or new_x >= width-rx or new_y >= height-ry:
                 return image_bytes, {"applied": False, "reason": "iris_region_too_small_or_outside_image", "regions": 0}
-            plans.append((name, (old_x, old_y), (new_x, new_y), (rx, ry)))
+
+            source_ellipse = np.zeros((height, width), dtype=np.uint8)
+            target_ellipse = np.zeros((height, width), dtype=np.uint8)
+            cv2.ellipse(source_ellipse, old_point, (rx, ry), 0.0, 0, 360, 255, -1, cv2.LINE_AA)
+            cv2.ellipse(target_ellipse, new_point, (rx, ry), 0.0, 0, 360, 255, -1, cv2.LINE_AA)
+            source_visible = cv2.bitwise_and(source_ellipse, aperture_safe)
+            target_visible = cv2.bitwise_and(target_ellipse, aperture_safe)
+            source_area = max(1, int(np.count_nonzero(source_ellipse)))
+            target_area = max(1, int(np.count_nonzero(target_ellipse)))
+            source_visible_fraction = float(np.count_nonzero(source_visible)) / source_area
+            target_visible_fraction = float(np.count_nonzero(target_visible)) / target_area
+            center_clearance = float(cv2.pointPolygonTest(contour.astype(np.float32), (float(new_x), float(new_y)), True))
+
+            # Allow natural partial eyelid overlap, but keep the pupil centre
+            # inside the eye and require a majority of the iris patch to remain
+            # visible. The clipped masks ensure no eyelid pixels are erased or
+            # painted over. Both eyes must pass before any pixel is changed.
+            min_source_visible_fraction = 0.55
+            min_target_visible_fraction = 0.55
+            if center_clearance < -0.5:
+                return image_bytes, {
+                    "applied": False,
+                    "reason": "target_iris_center_outside_eye_aperture",
+                    "regions": 0,
+                    "eye": name,
+                    "target_visible_fraction": round(target_visible_fraction, 4),
+                    "target_center_clearance_px": round(center_clearance, 2),
+                    "min_target_visible_fraction": min_target_visible_fraction,
+                }
+            if target_visible_fraction < min_target_visible_fraction:
+                return image_bytes, {
+                    "applied": False,
+                    "reason": "target_iris_mostly_occluded_by_eyelid",
+                    "regions": 0,
+                    "eye": name,
+                    "target_visible_fraction": round(target_visible_fraction, 4),
+                    "target_center_clearance_px": round(center_clearance, 2),
+                    "min_target_visible_fraction": min_target_visible_fraction,
+                }
+            if source_visible_fraction < min_source_visible_fraction or int(np.count_nonzero(source_visible)) < 12:
+                return image_bytes, {
+                    "applied": False,
+                    "reason": "source_iris_insufficiently_visible",
+                    "regions": 0,
+                    "eye": name,
+                    "source_visible_fraction": round(source_visible_fraction, 4),
+                    "min_source_visible_fraction": min_source_visible_fraction,
+                }
+
+            plans.append({
+                "name": name,
+                "old_center": (old_x, old_y),
+                "new_center": (new_x, new_y),
+                "old_point": old_point,
+                "new_point": new_point,
+                "radii": (rx, ry),
+                "source_mask": source_visible,
+                "destination_aperture": aperture_safe,
+            })
             eye_details[name] = {
                 "dx_px": round(dx_px, 2),
                 "dy_px": round(dy_px, 2),
                 "gaze_before": {"x": round(float(eye["gaze_x"]), 4), "y": round(float(eye["gaze_y"]), 4)},
                 "gaze_target": {"x": round(float(target_eye["gaze_x"]), 4), "y": round(float(target_eye["gaze_y"]), 4)},
+                "source_visible_fraction": round(source_visible_fraction, 4),
+                "target_visible_fraction": round(target_visible_fraction, 4),
+                "target_center_clearance_px": round(center_clearance, 2),
+                "eyelid_clip_applied": True,
             }
 
-        for _name, old_center, new_center, radii in plans:
-            old_mask = np.zeros((height, width), dtype=np.uint8)
-            old_point = (int(round(old_center[0])), int(round(old_center[1])))
-            new_point = (int(round(new_center[0])), int(round(new_center[1])))
-            angle = 0.0
-            rx, ry = radii
-            cv2.ellipse(old_mask, old_point, (rx, ry), angle, 0, 360, 255, -1, cv2.LINE_AA)
-            # Inpaint only the former iris location; all pixels outside these two
-            # tiny eye-local areas remain byte-for-byte unchanged before PNG encoding.
-            cleared = cv2.inpaint(working, old_mask, 2.0, cv2.INPAINT_TELEA)
+        for plan in plans:
+            old_point = plan["old_point"]
+            new_point = plan["new_point"]
+            source_mask = plan["source_mask"]
+            destination_aperture = plan["destination_aperture"]
+            # Remove only the visible iris pixels. The one-pixel eyelid guard
+            # remains untouched, including where the original iris is occluded.
+            cleared = cv2.inpaint(working, source_mask, 2.0, cv2.INPAINT_TELEA)
             matrix = np.asarray([[1.0, 0.0, new_point[0] - old_point[0]], [0.0, 1.0, new_point[1] - old_point[1]]], dtype=np.float32)
             shifted_patch = cv2.warpAffine(original, matrix, (width, height), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-            shifted_mask = cv2.warpAffine(old_mask, matrix, (width, height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-            alpha = cv2.GaussianBlur(shifted_mask, (0, 0), sigmaX=1.0, sigmaY=1.0).astype(np.float32) / 255.0
-            alpha = alpha[:, :, None]
+            shifted_mask = cv2.warpAffine(source_mask, matrix, (width, height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+            # Clip the translated pixels to the target eye aperture so the
+            # eyelid remains in front of the iris instead of being overwritten.
+            shifted_mask = cv2.bitwise_and(shifted_mask, destination_aperture)
+            blurred = cv2.GaussianBlur(shifted_mask, (0, 0), sigmaX=1.0, sigmaY=1.0).astype(np.float32) / 255.0
+            aperture_alpha = destination_aperture.astype(np.float32) / 255.0
+            alpha = np.minimum(blurred, aperture_alpha)[:, :, None]
             working = np.clip(cleared.astype(np.float32) * (1.0 - alpha) + shifted_patch.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
 
         output = io.BytesIO()
@@ -1222,7 +1291,11 @@ def apply_local_iris_gaze_correction(
         return corrected_bytes, {
             "applied": True,
             "method": "opencv_local_iris_translation",
-            "reason": "both_irises_shifted_inside_existing_eye_openings",
+            "reason": "both_irises_shifted_with_eyelid_occlusion_clipped",
+            "eyelid_overlap_allowed": True,
+            "eyelid_pixels_preserved": True,
+            "min_source_visible_fraction": 0.55,
+            "min_target_visible_fraction": 0.55,
             "regions": 2,
             "max_normalized_delta": round(max_error, 4),
             "requested_gaze_delta": {eye: {"x": round(v[0], 4), "y": round(v[1], 4)} for eye, v in requested_deltas.items()},
