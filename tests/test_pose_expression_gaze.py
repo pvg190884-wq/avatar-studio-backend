@@ -420,3 +420,32 @@ def test_generated_gaze_wrapper_rolls_back_when_verification_does_not_improve(mo
     assert corrected_bytes == original_bytes
     assert info["applied"] is False
     assert info["reason"] == "post_correction_gaze_did_not_improve"
+
+
+def test_generated_gaze_wrapper_does_not_block_iris_fix_for_21_degree_pitch_delta(monkeypatch):
+    import copy
+    import routers.create_studio_pose_matching as pose_module
+
+    generated = _synthetic_local_gaze_profile(gaze_x=0.0, gaze_y=0.0)
+    target = _synthetic_local_gaze_profile(gaze_x=0.07, gaze_y=-0.08)
+    # This reproduces the reported failure: generated head pitch differs by 21.18°.
+    generated.update({"yaw_deg": -17.90, "pitch_deg": -157.29, "roll_deg": -10.05})
+    target.update({"yaw_deg": -22.74, "pitch_deg": -178.47, "roll_deg": -15.61})
+
+    # Pixel-only iris movement must leave the generated head geometry unchanged.
+    verified_after = copy.deepcopy(generated)
+    verified_after["gaze_x"] = target["gaze_x"]
+    verified_after["gaze_y"] = target["gaze_y"]
+    checked_profiles = iter((generated, verified_after))
+    monkeypatch.setattr(pose_module, "analyse_face_pose", lambda _image: next(checked_profiles))
+    original_bytes = _synthetic_eye_image(generated)
+
+    corrected_bytes, info = pose_module.correct_generated_gaze_to_template(original_bytes, target)
+
+    assert info["attempted"] is True
+    assert info["applied"] is True
+    assert info["head_pose_delta"]["pitch_deg"] == pytest.approx(21.18, abs=0.02)
+    assert info["head_pose_gate"] == "diagnostic_only_for_iris_local_edit"
+    assert info["reason"] == "post_correction_checks_passed"
+    assert info["gaze_error_after"] < info["gaze_error_before"]
+    assert corrected_bytes != original_bytes
