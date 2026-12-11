@@ -1352,22 +1352,81 @@ def correct_generated_gaze_to_template(
             float(profile["gaze_y"]) - float(target_profile["gaze_y"]),
         )
 
-    def _geometry_failure(candidate_profile: dict[str, Any] | None) -> str | None:
+    def _smile_region_pixel_integrity(candidate_bytes: bytes) -> dict[str, Any]:
+        """Verify the actual mouth/lip pixels are untouched by iris-only editing.
+
+        FaceMesh can slightly change its derived smile_score after an eye-region
+        edit even when the mouth itself was never modified. The smile metric is
+        therefore diagnostic only here. Pixel equality over the mouth landmark
+        envelope is the authoritative safety check for this local operation.
+        """
+        try:
+            keypoints = generated_profile.get("keypoints") or {}
+            mouth_ids = (
+                146, 91, 181, 84, 17, 314, 405, 321, 375, 308, 324, 318, 402,
+                317, 87, 178, 88, 95, 78, 191, 80, 81, 82, 312, 311, 310,
+                415, 409, 270, 269, 267, 0, 37, 39, 40, 185, 61, 291, 13, 14,
+            )
+            points = []
+            for landmark_id in mouth_ids:
+                point = keypoints.get(str(landmark_id))
+                if isinstance(point, (list, tuple)) and len(point) >= 2:
+                    x, y = float(point[0]), float(point[1])
+                    if math.isfinite(x) and math.isfinite(y) and 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+                        points.append((x, y))
+            if len(points) < 8:
+                return {"verified": False, "reason": "mouth_landmarks_unavailable", "landmarks_used": len(points)}
+
+            before_image = _open_rgb(image_bytes)
+            after_image = _open_rgb(candidate_bytes)
+            if before_image.size != after_image.size:
+                return {"verified": False, "reason": "image_dimensions_changed"}
+            width, height = before_image.size
+            face_width = float(generated_profile.get("face_width_px") or max(1, width * 0.25))
+            face_height = float(generated_profile.get("face_height_px") or max(1, height * 0.25))
+            pad_x = max(3, int(round(face_width * 0.035)))
+            pad_y = max(3, int(round(face_height * 0.025)))
+            x0 = max(0, int(math.floor(min(point[0] for point in points) * width)) - pad_x)
+            y0 = max(0, int(math.floor(min(point[1] for point in points) * height)) - pad_y)
+            x1 = min(width, int(math.ceil(max(point[0] for point in points) * width)) + pad_x + 1)
+            y1 = min(height, int(math.ceil(max(point[1] for point in points) * height)) + pad_y + 1)
+            before_crop = np.asarray(before_image.crop((x0, y0, x1, y1)), dtype=np.int16)
+            after_crop = np.asarray(after_image.crop((x0, y0, x1, y1)), dtype=np.int16)
+            diff = np.abs(before_crop - after_crop)
+            changed_pixels = int(np.count_nonzero(np.max(diff, axis=2)))
+            max_channel_delta = int(diff.max()) if diff.size else 0
+            return {
+                "verified": changed_pixels == 0,
+                "reason": "mouth_pixels_unchanged" if changed_pixels == 0 else "mouth_pixels_changed",
+                "roi_xyxy": [x0, y0, x1, y1],
+                "landmarks_used": len(points),
+                "changed_pixels": changed_pixels,
+                "max_channel_delta": max_channel_delta,
+            }
+        except Exception as exc:
+            return {"verified": False, "reason": f"mouth_pixel_check_error:{type(exc).__name__}"}
+
+    def _geometry_failure(
+        candidate_profile: dict[str, Any] | None,
+        candidate_bytes: bytes,
+    ) -> tuple[str | None, dict[str, Any]]:
         if not candidate_profile:
-            return "post_correction_face_check_failed"
+            return "post_correction_face_check_failed", {"verified": False, "reason": "face_profile_unavailable"}
         geometry_checks = {
             "yaw_deg": 1.25,
             "pitch_deg": 1.25,
             "roll_deg": 1.25,
-            "smile_score": 0.025,
         }
         for key, tolerance in geometry_checks.items():
             before_value = generated_profile.get(key)
             after_value = candidate_profile.get(key)
             if before_value is not None and after_value is not None:
                 if abs(float(before_value) - float(after_value)) > tolerance:
-                    return f"post_correction_geometry_check_failed:{key}"
-        return None
+                    return f"post_correction_geometry_check_failed:{key}", {"verified": False, "reason": f"head_geometry_changed:{key}"}
+        smile_integrity = _smile_region_pixel_integrity(candidate_bytes)
+        if not smile_integrity.get("verified"):
+            return "post_correction_smile_pixel_integrity_failed", smile_integrity
+        return None, smile_integrity
 
     before_error = _gaze_error(generated_profile)
     first_bytes, first_apply_info = apply_local_iris_gaze_correction(
@@ -1412,7 +1471,8 @@ def correct_generated_gaze_to_template(
             "regions": 0,
         }
 
-    first_geometry_failure = _geometry_failure(first_profile)
+    first_geometry_failure, first_smile_integrity = _geometry_failure(first_profile, first_bytes)
+    first_pass["smile_pixel_integrity"] = first_smile_integrity
     first_error = _gaze_error(first_profile)
     if first_geometry_failure:
         return image_bytes, {
@@ -1420,6 +1480,8 @@ def correct_generated_gaze_to_template(
             "applied": False,
             "reason": first_geometry_failure,
             "regions": 0,
+            "smile_pixel_integrity": first_smile_integrity,
+            "smile_score_metric_delta": round(abs(float(generated_profile.get("smile_score", 0.0)) - float(first_profile.get("smile_score", 0.0))), 4),
             "gaze_error_after_first_pass": round(first_error, 4) if first_error is not None else None,
         }
     if before_error is None or first_error is None:
@@ -1468,6 +1530,9 @@ def correct_generated_gaze_to_template(
             "second_pass_attempted": False,
             "second_pass_applied": False,
             "second_pass_reason": "global_gaze_error_within_tolerance",
+            "smile_pixel_integrity_first_pass": first_smile_integrity,
+            "smile_score_metric_delta_first_pass": round(abs(float(generated_profile.get("smile_score", 0.0)) - float(first_profile.get("smile_score", 0.0))), 4),
+            "smile_pixel_integrity_second_pass": None,
             "best_pass_retained": 1,
             "nominal_cumulative_correction_scale": float(first_apply_info.get("correction_scale", 0.0)),
         }
@@ -1507,6 +1572,9 @@ def correct_generated_gaze_to_template(
             "second_pass_attempted": True,
             "second_pass_applied": False,
             "second_pass_reason": second_apply_info.get("reason"),
+            "smile_pixel_integrity_first_pass": first_smile_integrity,
+            "smile_score_metric_delta_first_pass": round(abs(float(generated_profile.get("smile_score", 0.0)) - float(first_profile.get("smile_score", 0.0))), 4),
+            "smile_pixel_integrity_second_pass": None,
             "best_pass_retained": 1,
             "nominal_cumulative_correction_scale": 0.40,
         }
@@ -1515,7 +1583,8 @@ def correct_generated_gaze_to_template(
         second_profile = analyse_face_pose(second_bytes)
     except Exception:
         second_profile = None
-    second_failure = _geometry_failure(second_profile)
+    second_failure, second_smile_integrity = _geometry_failure(second_profile, second_bytes)
+    second_pass["smile_pixel_integrity"] = second_smile_integrity
     second_error = _gaze_error(second_profile)
     if second_failure is None and (second_error is None or second_error >= best_error - 0.008):
         second_failure = "post_correction_second_pass_did_not_improve"
@@ -1541,6 +1610,11 @@ def correct_generated_gaze_to_template(
             "second_pass_attempted": True,
             "second_pass_applied": False,
             "second_pass_reason": second_failure,
+            "second_pass_smile_pixel_integrity": second_smile_integrity,
+            "smile_pixel_integrity_first_pass": first_smile_integrity,
+            "smile_score_metric_delta_first_pass": round(abs(float(generated_profile.get("smile_score", 0.0)) - float(first_profile.get("smile_score", 0.0))), 4),
+            "smile_pixel_integrity_second_pass": second_smile_integrity,
+            "smile_score_metric_delta_second_pass": round(abs(float(generated_profile.get("smile_score", 0.0)) - float(second_profile.get("smile_score", 0.0))), 4) if second_profile else None,
             "best_pass_retained": 1,
             "nominal_cumulative_correction_scale": 0.40,
         }
@@ -1579,6 +1653,10 @@ def correct_generated_gaze_to_template(
         "second_pass_attempted": True,
         "second_pass_applied": True,
         "second_pass_reason": "post_correction_checks_passed",
+        "smile_pixel_integrity_first_pass": first_smile_integrity,
+        "smile_pixel_integrity_second_pass": second_smile_integrity,
+        "smile_score_metric_delta_first_pass": round(abs(float(generated_profile.get("smile_score", 0.0)) - float(first_profile.get("smile_score", 0.0))), 4),
+        "smile_score_metric_delta_second_pass": round(abs(float(generated_profile.get("smile_score", 0.0)) - float(second_profile.get("smile_score", 0.0))), 4),
         "best_pass_retained": 2,
         "correction_scale_first_pass": first_apply_info.get("correction_scale"),
         "correction_scale_second_pass": second_apply_info.get("correction_scale"),
