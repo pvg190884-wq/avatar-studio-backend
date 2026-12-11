@@ -1104,24 +1104,54 @@ def apply_local_iris_gaze_correction(
     if before is None or target is None:
         return image_bytes, {"applied": False, "reason": "eye_landmarks_unavailable", "regions": 0}
 
-    deltas: dict[str, tuple[float, float]] = {}
+    requested_deltas: dict[str, tuple[float, float]] = {}
     max_error = 0.0
     any_needed = False
+    max_requested_x = 0.0
+    max_requested_y = 0.0
     for name in ("left", "right"):
         dx = float(target[name]["gaze_x"]) - float(before[name]["gaze_x"])
         dy = float(target[name]["gaze_y"]) - float(before[name]["gaze_y"])
-        deltas[name] = (dx, dy)
+        requested_deltas[name] = (dx, dy)
         max_error = max(max_error, math.hypot(dx, dy))
+        max_requested_x = max(max_requested_x, abs(dx))
+        max_requested_y = max(max_requested_y, abs(dy))
         any_needed = any_needed or max(abs(dx), abs(dy)) >= float(min_delta)
-        if abs(dx) > float(max_horizontal_delta) or abs(dy) > float(max_vertical_delta):
-            return image_bytes, {
-                "applied": False,
-                "reason": "gaze_delta_outside_safe_local_range",
-                "regions": 0,
-                "gaze_delta": {eye: {"x": round(v[0], 4), "y": round(v[1], 4)} for eye, v in deltas.items()},
-            }
     if not any_needed:
         return image_bytes, {"applied": False, "reason": "gaze_already_close", "regions": 0, "max_delta": round(max_error, 4)}
+
+    # Preserve the existing per-eye safety envelope. If the full gaze change is
+    # too large, move BOTH irises by the same bounded fraction toward the target
+    # instead of rejecting the whole correction. A shared scale preserves the
+    # binocular direction; eyelid-contour and post-correction checks still decide
+    # whether the partial move is safe. Very large requests remain fail-closed.
+    # Keep each pass deliberately conservative: move at most 40% of the
+    # requested gaze delta, while retaining the existing absolute per-axis
+    # safety envelope. A shared scale keeps both eyes moving coherently.
+    max_correction_scale = 0.40
+    correction_scale = min(
+        max_correction_scale,
+        float(max_horizontal_delta) / max_requested_x if max_requested_x > 0 else 1.0,
+        float(max_vertical_delta) / max_requested_y if max_requested_y > 0 else 1.0,
+    )
+    # Fail closed only when the requested displacement is so large that even
+    # the existing per-axis limits would permit less than 20% of the move.
+    # This replaces the old 0.65 threshold, which rejected the intended 0.40 step.
+    min_partial_scale = 0.20
+    if correction_scale < min_partial_scale:
+        return image_bytes, {
+            "applied": False,
+            "reason": "gaze_delta_outside_safe_local_range",
+            "regions": 0,
+            "gaze_delta": {eye: {"x": round(v[0], 4), "y": round(v[1], 4)} for eye, v in requested_deltas.items()},
+            "correction_scale": round(correction_scale, 4),
+            "max_correction_scale": max_correction_scale,
+            "min_partial_scale": min_partial_scale,
+        }
+    deltas = {
+        name: (dx * correction_scale, dy * correction_scale)
+        for name, (dx, dy) in requested_deltas.items()
+    }
 
     try:
         import cv2
@@ -1195,6 +1225,12 @@ def apply_local_iris_gaze_correction(
             "reason": "both_irises_shifted_inside_existing_eye_openings",
             "regions": 2,
             "max_normalized_delta": round(max_error, 4),
+            "requested_gaze_delta": {eye: {"x": round(v[0], 4), "y": round(v[1], 4)} for eye, v in requested_deltas.items()},
+            "applied_gaze_delta": {eye: {"x": round(v[0], 4), "y": round(v[1], 4)} for eye, v in deltas.items()},
+            "correction_scale": round(correction_scale, 4),
+            "max_correction_scale": max_correction_scale,
+            "min_partial_scale": min_partial_scale,
+            "partial_step": correction_scale < 0.9999,
             "eyes": eye_details,
         }
     except Exception as exc:
